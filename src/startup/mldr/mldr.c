@@ -211,9 +211,10 @@ void* __mldr_main_stack_top = NULL;
 static int kernel_major = -1;
 static int kernel_minor = -1;
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 // x86Sim: the iOS simulator's dyld shared cache. dyld_sim maps it privately with MAP_FIXED at the addresses the cache
-// was built for (x86_64: SHARED_REGION_BASE_X86_64 0x7FF800000000, 6 subcaches, 24 GB, no slide info), so it can't
+// was built for (x86_64: SHARED_REGION_BASE_X86_64 0x7FF800000000, 6 subcaches, 24 GB, no slide info; arm64:
+// 0x1C0000000, 4 GB, the range arm64_host_setup keeps free for the translator on x86-64), so it can't
 // move and every process maps the same file pages at the same addresses (clean pages stay shared in the page cache).
 // On macOS that range is the shared region and nothing else lives there; on Linux it is where the kernel puts a
 // randomized stack and the top-down mmap area. Reserve it (PROT_NONE, no commit) before anything is loaded so later
@@ -222,8 +223,13 @@ static int kernel_minor = -1;
 // ADDR_NO_RANDOMIZE: the stack is then just below TASK_SIZE, above the range, and children inherit the personality.
 // If it still can't be reserved, hide DYLD_SHARED_CACHE_DIR so dyld_sim runs without the cache instead of mapping
 // over live memory.
+#if defined(__x86_64__)
 #define SIM_SHARED_REGION_BASE 0x7FF800000000ULL
 #define SIM_SHARED_REGION_SIZE 0x600000000ULL
+#else // arm64sim: an arm64 host runs the arm64 runtime's code natively
+#define SIM_SHARED_REGION_BASE 0x1C0000000ULL
+#define SIM_SHARED_REGION_SIZE 0x100000000ULL
+#endif
 
 static void reserve_sim_shared_region(char** argv, char** envp)
 {
@@ -437,7 +443,7 @@ int main(int argc, char** argv, char** envp)
 	}
 	mldr_load_results.envp = envp;
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 	reserve_sim_shared_region(argv, envp);
 #endif
 
