@@ -269,6 +269,51 @@ static void trap_darwin_svc(void)
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
 		fprintf(stderr, "mldr: no seccomp filter for the simulator's Darwin system calls (%s)\n", strerror(errno));
 }
+
+// arm64sim: X86SIM_A64_GENV_<NAME>=v reaches a simulator program as NAME=v, in place of any other NAME, as libarm64jit
+// hands the environment to the programs it translates (host.cpp, Speed 28). launchd_sim forces the device's
+// DYLD_INSERT_LIBRARIES (libsimshim, ...) on every job, so x86Sim sends an app's own DYLD_* this way (simctl launch's
+// environment, x86sim launch --env, x86sim test's injection); without this they never arrived.
+static void apply_guest_env(struct load_results* lr)
+{
+	static const char pre[] = "X86SIM_A64_GENV_";
+	const size_t pl = sizeof(pre) - 1;
+	char** out;
+	int i, j, k = 0, n = 0;
+
+	// the array ends before envc: process_special_env's unsetenv() calls took the __mldr_* entries out of it
+	while (n < lr->envc && lr->envp[n] != NULL)
+		n++;
+	for (i = 0; i < n; i++)
+		if (strncmp(lr->envp[i], pre, pl) == 0 && strchr(lr->envp[i] + pl, '=') != NULL)
+			break;
+	if (i == n)
+		return;
+	out = malloc((n + 1) * sizeof(char*));
+	if (out == NULL)
+		return;
+	for (i = 0; i < n; i++)
+	{
+		char* e = lr->envp[i];
+		const char* eq = strchr(e, '=');
+		size_t nl = eq != NULL ? (size_t)(eq - e) : strlen(e);
+		bool given = false;
+
+		if (strncmp(e, pre, pl) == 0 && eq != NULL)
+		{
+			out[k++] = e + pl;
+			continue;
+		}
+		for (j = 0; j < n && !given; j++)
+			given = strncmp(lr->envp[j], pre, pl) == 0 && strncmp(lr->envp[j] + pl, e, nl) == 0
+				&& lr->envp[j][pl + nl] == '=';
+		if (!given)
+			out[k++] = e;
+	}
+	out[k] = NULL;
+	lr->envp = out;
+	lr->envc = k;
+}
 #endif
 
 static void reserve_sim_shared_region(char** argv, char** envp)
@@ -543,6 +588,7 @@ int main(int argc, char** argv, char** envp)
 		const char* base = strrchr(filename, '/');
 		prctl(PR_SET_NAME, base ? base + 1 : filename, 0, 0, 0);
 		trap_darwin_svc();
+		apply_guest_env(&mldr_load_results);
 	}
 #endif
 
