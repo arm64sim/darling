@@ -27,6 +27,9 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 //     mrs Xt, TPIDRRO_EL0
 //     and Xt, Xt, #~7          (the documented _os_tsd_get_base() sequence)
 //
+// or, in code built since the iOS 27 / macOS 27 SDKs, with a mask that also
+// clears the bits above the 48-bit address (#0xfffffffffff8).
+//
 // A Linux process cannot set TPIDRRO_EL0 (it reads as zero), so mldr turns the
 // pair into
 //
@@ -45,7 +48,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 // (DDI 0487): the MRS (register) instruction with TPIDRRO_EL0 (op0=3, op1=3,
 // CRn=13, CRm=0, op2=3) and TPIDR_EL0 (op2=2), AND (immediate) and
 // LDR (immediate, unsigned offset). The AND bitmask immediate for ~7 is
-// N=1, immr=61, imms=60.
+// N=1, immr=61, imms=60; for 0xfffffffffff8 (bits 3-47) N=1, immr=61, imms=44.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -55,6 +58,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #define MLDR_A64_MRS_TPIDR_EL0       0xD53BD040u
 #define MLDR_A64_MRS_MASK            0xFFFFFFE0u // all but Rt
 #define MLDR_A64_AND_X_CLEAR_LOW3    0x927DF000u // AND Xd, Xn, #~7
+#define MLDR_A64_AND_X_TSD48         0x927DB000u // AND Xd, Xn, #0xfffffffffff8
 #define MLDR_A64_AND_X_MASK          0xFFFFFC00u // all but Rn and Rd
 #define MLDR_A64_LDR_X_UOFFSET       0xF9400000u // LDR Xt, [Xn, #imm]
 
@@ -77,7 +81,7 @@ static inline bool mldr_tsd_read_pair(uint32_t first, uint32_t second, uint32_t*
 	uint32_t rt = first & 0x1F;
 	if (rt == 31)
 		return false;
-	if ((second & MLDR_A64_AND_X_MASK) != MLDR_A64_AND_X_CLEAR_LOW3)
+	if ((second & MLDR_A64_AND_X_MASK) != MLDR_A64_AND_X_CLEAR_LOW3 && (second & MLDR_A64_AND_X_MASK) != MLDR_A64_AND_X_TSD48)
 		return false;
 	if ((second & 0x1F) != rt || ((second >> 5) & 0x1F) != rt)
 		return false;

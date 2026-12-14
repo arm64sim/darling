@@ -236,6 +236,8 @@ static void test_encodings(void)
 		ok &= l.ok && l.offset == 64 && l.rn == r && l.rt == 31 - r;
 	}
 	check(ok, "MRS TPIDRRO_EL0/TPIDR_EL0, AND #~7 and LDR constants decode to the documented fields");
+	struct and_imm a48 = decode_and_x(MLDR_A64_AND_X_TSD48 | (8 << 5) | 8);
+	check(a48.ok && a48.rd == 8 && a48.rn == 8 && a48.imm == 0x0000FFFFFFFFFFF8ull, "AND #0xfffffffffff8 constant decodes to bits 3-47");
 
 	// the reference decoder itself: well-known logical immediates
 	uint64_t v;
@@ -250,6 +252,9 @@ static void test_pair_detection(void)
 	uint32_t reg;
 	uint32_t mrs8 = MLDR_A64_MRS_TPIDRRO_EL0 | 8;
 	check(mldr_tsd_read_pair(mrs8, encode_and_not7(8, 8), &reg) && reg == 8, "pair: mrs x8 + and x8, x8, #~7 matches");
+	// the 48-bit mask of iOS 27's dyld_sim (os_unfair_lock_assert_not_owner: 0x927DB108)
+	check(mldr_tsd_read_pair(mrs8, 0x927DB108u, &reg) && reg == 8, "pair: mrs x8 + and x8, x8, #0xfffffffffff8 matches");
+	check(!mldr_tsd_read_pair(mrs8, 0x927DB109u, &reg), "pair: 48-bit mask into another register does not match");
 	check(!mldr_tsd_read_pair(mrs8, encode_and_not7(9, 8), &reg), "pair: different destination does not match");
 	check(!mldr_tsd_read_pair(mrs8, encode_and_not7(8, 9), &reg), "pair: different source does not match");
 	// AND Xd, Xn, #7 (the CPU number), N=1 immr=0 imms=2
