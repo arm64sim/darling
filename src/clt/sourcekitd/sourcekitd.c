@@ -3,7 +3,9 @@
  * SwiftLint (through SourceKitten) does from Xcode's. Xcode's own is arm64 only now, and Darling runs x86_64, so this
  * one forwards each function of sourcekitd's C API to the host Swift toolchain's Linux libsourcekitdInProc.so, which
  * exports the same functions, through Darling's ELF loader: x86_64 has one calling convention on both sides, so every
- * export is a jump to the host function and the arguments pass as they are.
+ * export is a jump to the host function and the arguments pass as they are. On arm64 (Darling on an arm64 host) the
+ * same holds for this API: Apple's arm64 convention differs from AAPCS64 only in variadic arguments, which no
+ * function here takes, and in who widens narrow integer arguments, which the caller does on Darwin and is harmless.
  *
  * The host library is $LINUX_SOURCEKIT_LIB_PATH/libsourcekitdInProc.so (the variable SourceKitten reads on Linux),
  * else the host's library search path's libsourcekitdInProc.so. Without one, a call prints why and aborts.
@@ -16,8 +18,12 @@
  * sourcekitd_send_request_sync); ones the host library calls from threads of its own (asynchronous requests,
  * notification handlers) would run macOS code on a Linux thread, which Darling has not set up.
  */
-#ifndef __x86_64__
-#error sourcekitdInProc forwards to the host library on x86_64 only
+#if defined(__x86_64__)
+#define JUMP_TO_HOST(name) "\tjmpq *_host_" #name "(%rip)\n"
+#elif defined(__aarch64__) || defined(__arm64__)
+#define JUMP_TO_HOST(name) "\tadrp x16, _host_" #name "@PAGE\n\tldr x16, [x16, _host_" #name "@PAGEOFF]\n\tbr x16\n"
+#else
+#error sourcekitdInProc forwards to the host library on x86_64 and arm64 only
 #endif
 
 #include <stdio.h>
@@ -37,7 +43,7 @@ static void missing(void)
 
 #define F(name) \
 	__attribute__((visibility("hidden"))) void* host_##name = (void*) missing; \
-	__asm__(".text\n.globl _" #name "\n.p2align 4\n_" #name ":\n\tjmpq *_host_" #name "(%rip)\n");
+	__asm__(".text\n.globl _" #name "\n.p2align 4\n_" #name ":\n" JUMP_TO_HOST(name));
 #define S(name) __attribute__((visibility("hidden"))) void* host_##name = (void*) missing;
 #include "functions.h"
 #undef F
