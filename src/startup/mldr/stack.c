@@ -25,6 +25,10 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "loader.h"
 #include <darling-config.h>
 #include "elfcalls/elfcalls.h"
@@ -96,11 +100,53 @@ void elfcalls_make(struct elf_calls* calls);
 // Present, set to 1, when mldr turned the PAC keys off for this process, the
 // same key name XNU's kernel uses for dyld.
 #define MLDR_PTRAUTH_KEY "ptrauth_disabled=1"
-#define MLDR_APPLEP_COUNT 8
+// XNU's executable_boothash= (bsd/kern/kern_exec.c, APP_BOOT_SESSION_KEY): 20 bytes in hex, the same for one
+// executable within one boot. The iOS 27 simulator's xzone malloc seeds its type buckets with it, and stops a known
+// platform process that has none (launchd_sim: "BUG IN LIBMALLOC: couldn't find executable_boothash").
+#define MLDR_BOOTHASH_KEY "executable_boothash="
+#define MLDR_BOOTHASH_BYTES 20
+#define MLDR_BOOTHASH_SIZE (sizeof(MLDR_BOOTHASH_KEY) + 2 * MLDR_BOOTHASH_BYTES)
+#define MLDR_APPLEP_COUNT 9
 #define MLDR_RSEQ_CPU_SIZE (sizeof(MLDR_RSEQ_CPU_KEY) + 2 * sizeof(unsigned long))
 #define MLDR_PTRAUTH_SIZE sizeof(MLDR_PTRAUTH_KEY)
 uintptr_t __darling_arm64_tsd_slot_offset(void);
 bool __darling_arm64_rseq_cpu_offset(intptr_t* offset);
+
+// XNU hashes the boot session UUID with the executable's code directory hash (SHA-256). mldr has no code directory: it
+// mixes Linux's boot id with the file's identity (device, inode, size, change times), which changes when the file does.
+// Like kern.bootsessionuuid, the boot id is no secret; the value only has to stay put per executable and boot.
+static bool mldr_boothash(const char* filepath, char out[MLDR_BOOTHASH_SIZE])
+{
+	char boot_id[64];
+	int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t n = read(fd, boot_id, sizeof(boot_id));
+	close(fd);
+	struct stat st;
+	if (n <= 0 || stat(filepath, &st) != 0)
+		return false;
+	// FNV-1a over the inputs, then a splitmix64 stream for the bytes
+	uint64_t h = 0xcbf29ce484222325ull;
+	const struct { const void* p; size_t n; } parts[] = {
+		{ boot_id, (size_t) n }, { &st.st_dev, sizeof(st.st_dev) }, { &st.st_ino, sizeof(st.st_ino) },
+		{ &st.st_size, sizeof(st.st_size) }, { &st.st_mtim, sizeof(st.st_mtim) }, { &st.st_ctim, sizeof(st.st_ctim) },
+	};
+	for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++)
+		for (size_t i = 0; i < parts[k].n; i++)
+			h = (h ^ ((const unsigned char*) parts[k].p)[i]) * 0x100000001b3ull;
+	memcpy(out, MLDR_BOOTHASH_KEY, sizeof(MLDR_BOOTHASH_KEY) - 1);
+	char* s = out + sizeof(MLDR_BOOTHASH_KEY) - 1;
+	for (int i = 0; i < MLDR_BOOTHASH_BYTES; i++, s += 2)
+	{
+		uint64_t z = (h += 0x9e3779b97f4a7c15ull);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+		z ^= z >> 31;
+		snprintf(s, 3, "%02x", (unsigned) (z & 0xff));
+	}
+	return true;
+}
 #else
 #if defined(MLDR_EMULATED_ARM64_APPLEP)
 #define MLDR_APPLEP_COUNT 6
@@ -109,6 +155,7 @@ bool __darling_arm64_rseq_cpu_offset(intptr_t* offset);
 #endif
 #define MLDR_RSEQ_CPU_SIZE 0
 #define MLDR_PTRAUTH_SIZE 0
+#define MLDR_BOOTHASH_SIZE 0
 #endif
 
 static struct elf_calls _elfcalls;
@@ -168,6 +215,7 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 	char rseq_cpu[MLDR_RSEQ_CPU_SIZE] = {0};
 	intptr_t rseq_cpu_offset = 0;
 	char __user* ptrauth_user = NULL;
+	char __user* boothash_user = NULL;
 	size_t applep_index;
 #endif
 	char __user* applep_contents[MLDR_APPLEP_COUNT];
@@ -238,7 +286,7 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 	// `envc`-count pointers for env vars (+1 for NULL)
 	// `sizeof(applep_contents) / sizeof(*applep_contents)`-count pointers for applep arguments (already includes NULL)
 	// space for exepath, kernfd, and elfcalls
-	sp -= 1 + 1 + (lr->argc + 1) + (lr->envc + 1) + (sizeof(applep_contents) / sizeof(*applep_contents)) + user_long_count(exepath_len + sizeof(EXECUTABLE_PATH) + sizeof(kernfd) + sizeof(elfcalls) + MLDR_TSD_SLOT_SIZE + MLDR_ELFCALLS_SIZE_SIZE + MLDR_RSEQ_CPU_SIZE + MLDR_PTRAUTH_SIZE);
+	sp -= 1 + 1 + (lr->argc + 1) + (lr->envc + 1) + (sizeof(applep_contents) / sizeof(*applep_contents)) + user_long_count(exepath_len + sizeof(EXECUTABLE_PATH) + sizeof(kernfd) + sizeof(elfcalls) + MLDR_TSD_SLOT_SIZE + MLDR_ELFCALLS_SIZE_SIZE + MLDR_RSEQ_CPU_SIZE + MLDR_PTRAUTH_SIZE + MLDR_BOOTHASH_SIZE);
 
 	exepath_user = (char __user*) lr->stack_top - exepath_len - sizeof(EXECUTABLE_PATH);
 	memcpy(exepath_user, EXECUTABLE_PATH, sizeof(EXECUTABLE_PATH)-1);
@@ -305,6 +353,10 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 		ptrauth_user = elfcalls_size_user - MLDR_RSEQ_CPU_SIZE - MLDR_PTRAUTH_SIZE;
 		memcpy(ptrauth_user, MLDR_PTRAUTH_KEY, MLDR_PTRAUTH_SIZE);
 	}
+
+	boothash_user = elfcalls_size_user - MLDR_RSEQ_CPU_SIZE - MLDR_PTRAUTH_SIZE - MLDR_BOOTHASH_SIZE;
+	if (!mldr_boothash(filepath, boothash_user))
+		boothash_user = NULL;
 #endif
 
 	applep_contents[0] = exepath_user;
@@ -319,6 +371,8 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 		applep_contents[applep_index++] = rseq_cpu_user;
 	if (ptrauth_user)
 		applep_contents[applep_index++] = ptrauth_user;
+	if (boothash_user)
+		applep_contents[applep_index++] = boothash_user;
 	applep_contents[applep_index] = NULL;
 #elif defined(MLDR_EMULATED_ARM64_APPLEP)
 	applep_contents[3] = emulated_elfcalls_size_user;
@@ -415,6 +469,9 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 #undef MLDR_ELFCALLS_SIZE_KEY
 #undef MLDR_RSEQ_CPU_KEY
 #undef MLDR_PTRAUTH_KEY
+#undef MLDR_BOOTHASH_KEY
+#undef MLDR_BOOTHASH_BYTES
+#undef MLDR_BOOTHASH_SIZE
 #undef MLDR_APPLEP_COUNT
 #undef MLDR_TSD_SLOT_SIZE
 #undef MLDR_ELFCALLS_SIZE_SIZE
