@@ -298,6 +298,9 @@ struct load_results {
 	// mldr turned the PAC keys off for this process; dyld is told through the apple vector
 	bool ptrauth_disabled;
 
+	// arm64sim: the main executable is built for an iOS, tvOS, watchOS or visionOS simulator (LC_BUILD_VERSION)
+	bool simulator;
+
 	size_t argc;
 	size_t envc;
 	char** argv;

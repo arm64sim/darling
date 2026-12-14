@@ -494,6 +494,16 @@ int main(int argc, char** argv, char** envp)
 	// under an external emulator, the slice the outer mldr chose
 	forced_arch = (cpu_type_t) external_guest_cputype;
 	load(filename, forced_arch, false, argv, &mldr_load_results);
+#if defined(__aarch64__)
+	// arm64sim: a simulator program runs natively here. Its Linux task is named after it, as XNU's p_comm and as
+	// arm64_host_setup names the programs x86-64 translates (x86Sim finds a phone's launchd_sim, SpringBoard, ... by
+	// it); Darling's own programs stay "mldr"
+	if (mldr_load_results.simulator)
+	{
+		const char* base = strrchr(filename, '/');
+		prctl(PR_SET_NAME, base ? base + 1 : filename, 0, 0, 0);
+	}
+#endif
 
 	// this was previously necessary when we were loading the binary from the LKM
 	// (presumably because the break was detected incorrectly)

@@ -1017,6 +1017,16 @@ no_slide:;
 				}
 				break;
 			}
+			case 0x32: // LC_BUILD_VERSION: cmd, cmdsize, platform, ...
+			{
+				// arm64sim: PLATFORM_IOSSIMULATOR, _TVOSSIMULATOR, _WATCHOSSIMULATOR, _VISIONOSSIMULATOR (mach-o/loader.h)
+				if (header.filetype == MH_EXECUTE && lc->cmdsize >= 3 * sizeof(uint32_t))
+				{
+					const uint32_t platform = ((const uint32_t*) lc)[2];
+					lr->simulator = platform == 7 || platform == 8 || platform == 9 || platform == 12;
+				}
+				break;
+			}
 		}
 
 		p += lc->cmdsize;
