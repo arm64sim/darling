@@ -68,6 +68,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <darlingserver/rpc-supplement.h>
 #include "rpc_arch.h"
 #include <sys/ptrace.h>
+#if defined(__aarch64__)
+#include <stddef.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#endif
 #include <pthread.h>
 #include <sys/utsname.h>
 #include <signal.h>
@@ -229,6 +235,40 @@ static int kernel_minor = -1;
 #else // arm64sim: an arm64 host runs the arm64 runtime's code natively
 #define SIM_SHARED_REGION_BASE 0x1C0000000ULL
 #define SIM_SHARED_REGION_SIZE 0x100000000ULL
+#endif
+
+#if defined(__aarch64__)
+// arm64sim: a Darwin system call made with "svc #0x80" in the simulator's shared cache (IOKit's iokit_user_client_trap)
+// is SIGSYS, which libsystem_kernel's sigexc answers as XNU would (emulate_darwin_svc). An arm64 Linux kernel would
+// run it as its own syscall x8, whatever x8 held. Only that range traps: Darling's libraries and x86Sim's shims make
+// their Linux syscalls from elsewhere, and the cache's code makes none.
+static void trap_darwin_svc(void)
+{
+	const uint64_t base = SIM_SHARED_REGION_BASE, end = SIM_SHARED_REGION_BASE + SIM_SHARED_REGION_SIZE;
+	const uint32_t ip_lo = offsetof(struct seccomp_data, instruction_pointer), ip_hi = ip_lo + 4;
+	struct sock_filter filter[] = {
+		/*  0 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		/*  1 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 0, 10),
+		// ip >= base
+		/*  2 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ip_hi),
+		/*  3 */ BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, (uint32_t) (base >> 32), 3, 0),
+		/*  4 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t) (base >> 32), 0, 7),
+		/*  5 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ip_lo),
+		/*  6 */ BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t) base, 0, 5),
+		// ip < end
+		/*  7 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ip_hi),
+		/*  8 */ BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t) (end >> 32), 0, 4),
+		/*  9 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t) (end >> 32), 0, 2),
+		/* 10 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, ip_lo),
+		/* 11 */ BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t) end, 0, 1),
+		/* 12 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		/* 13 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+	};
+	struct sock_fprog prog = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
+	// a filter needs no_new_privs without CAP_SYS_ADMIN: a simulator program runs no setuid one
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+		fprintf(stderr, "mldr: no seccomp filter for the simulator's Darwin system calls (%s)\n", strerror(errno));
+}
 #endif
 
 static void reserve_sim_shared_region(char** argv, char** envp)
@@ -502,6 +542,7 @@ int main(int argc, char** argv, char** envp)
 	{
 		const char* base = strrchr(filename, '/');
 		prctl(PR_SET_NAME, base ? base + 1 : filename, 0, 0, 0);
+		trap_darwin_svc();
 	}
 #endif
 
