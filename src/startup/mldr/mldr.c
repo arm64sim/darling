@@ -235,9 +235,11 @@ static int kernel_minor = -1;
 #if defined(__x86_64__)
 #define SIM_SHARED_REGION_BASE 0x7FF800000000ULL
 #define SIM_SHARED_REGION_SIZE 0x600000000ULL
-#else // arm64sim: an arm64 host runs the arm64 runtime's code natively
-#define SIM_SHARED_REGION_BASE 0x1C0000000ULL
-#define SIM_SHARED_REGION_SIZE 0x100000000ULL
+#else // arm64sim: an arm64 host runs the arm64 runtime's code natively. iOS 27's cache is built for 0x1C0000000; iOS
+// 26's, tvOS's, watchOS's and visionOS's for 0x180000000 (as libarm64jit keeps 0x180000000 up free on x86-64, x86Sim
+// 7e220274): from 0x180000000, 4 GB past 0x1C0000000
+#define SIM_SHARED_REGION_BASE 0x180000000ULL
+#define SIM_SHARED_REGION_SIZE 0x140000000ULL
 #endif
 
 #if defined(__aarch64__)
