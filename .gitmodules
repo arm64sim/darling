@@ -9,7 +9,7 @@
 	url = https://github.com/darlinghq/darling-libcxxabi.git
 [submodule "src/external/libkqueue"]
 	path = src/external/libkqueue
-	url = git@github.com:x86sim/darling-libkqueue.git
+	url = git@github.com:arm64sim/darling-libkqueue.git
 [submodule "src/external/zlib"]
 	path = src/external/zlib
 	url = https://github.com/darlinghq/darling-zlib.git
@@ -375,7 +375,7 @@
 	url = https://github.com/darlinghq/darling-pyobjc.git
 [submodule "src/external/darlingserver"]
 	path = src/external/darlingserver
-	url = git@github.com:x86sim/darlingserver.git
+	url = git@github.com:arm64sim/darlingserver.git
 [submodule "src/external/libmalloc"]
 	path = src/external/libmalloc
 	url = https://github.com/darlinghq/darling-libmalloc.git
@@ -450,7 +450,7 @@
 	url = https://github.com/x86sim/darling-metal.git
 [submodule "src/external/xnu"]
 	path = src/external/xnu
-	url = git@github.com:x86sim/darling-xnu.git
+	url = git@github.com:arm64sim/darling-xnu.git
 [submodule "src/external/libpcap"]
 	path = src/external/libpcap
 	url = https://github.com/darlinghq/darling-libpcap.git
