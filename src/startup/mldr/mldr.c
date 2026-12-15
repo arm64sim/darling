@@ -817,6 +817,33 @@ int main(int argc, char** argv, char** envp)
 
 	__mldr_main_stack_top = (void*)mldr_load_results.stack_top;
 
+#if defined(__aarch64__)
+	// arm64sim: x86sim debug --launch starts the program with X86SIM_A64_DEBUG=wait. On x86-64 hosts libarm64jit
+	// parks it before dyld_sim runs until lldb connects; natively the debug stub is a process of x86sim's own that
+	// attaches with ptrace, so the program waits here (dyld and the program mapped, nothing run) until it is traced,
+	// at most 30 s.
+	const char* dbg = getenv("X86SIM_A64_DEBUG");
+	if (dbg != NULL && strcmp(dbg, "wait") == 0)
+	{
+		for (int i = 0; i < 3000; i++)
+		{
+			char buf[2048];
+			int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+			ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+			if (fd >= 0)
+				close(fd);
+			if (n > 0)
+			{
+				buf[n] = '\0';
+				const char* t = strstr(buf, "TracerPid:");
+				if (t != NULL && atoi(t + sizeof("TracerPid:") - 1) != 0)
+					break;
+			}
+			usleep(10000);
+		}
+	}
+#endif
+
 	start_thread(&mldr_load_results);
 
 	__builtin_unreachable();
