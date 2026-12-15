@@ -387,7 +387,7 @@
 	url = https://github.com/darlinghq/darling-Libsystem.git
 [submodule "src/external/dyld"]
 	path = src/external/dyld
-	url = git@github.com:x86sim/darling-dyld.git
+	url = git@github.com:arm64sim/darling-dyld.git
 [submodule "src/external/AvailabilityVersions"]
 	path = src/external/AvailabilityVersions
 	url = https://github.com/darlinghq/darling-AvailabilityVersions.git
