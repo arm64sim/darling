@@ -73,6 +73,9 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include "elfcalls/svc_trampoline.h"
+#include <linux/capability.h>
+#include <sys/syscall.h>
 #endif
 #include <pthread.h>
 #include <sys/utsname.h>
@@ -238,13 +241,64 @@ static int kernel_minor = -1;
 #endif
 
 #if defined(__aarch64__)
-// arm64sim: a Darwin system call made with "svc #0x80" in the simulator's shared cache (IOKit's iokit_user_client_trap)
-// is SIGSYS, which libsystem_kernel's sigexc answers as XNU would (emulate_darwin_svc). An arm64 Linux kernel would
-// run it as its own syscall x8, whatever x8 held. Only that range traps: Darling's libraries and x86Sim's shims make
-// their Linux syscalls from elsewhere, and the cache's code makes none.
+// arm64sim: the page Darling's own Linux system calls are made from (elfcalls/svc_trampoline.h has the layout and
+// why). Assembled here; .org keeps each entry at the offset libsystem_kernel calls.
+__asm__(
+	".section .rodata\n"
+	".balign 4\n"
+	"svc_trampoline:\n"
+	"	svc #0\n"                       // DARLING_A64_SVC_SYSCALL
+	"	ret\n"
+	".org svc_trampoline + 0x08\n"
+	"	mov x8, #139\n"                 // DARLING_A64_SVC_RESTORER: rt_sigreturn
+	"	svc #0\n"
+	".org svc_trampoline + 0x10\n"
+	"	ldrb w9, [x7]\n"                // DARLING_A64_SVC_CANCEL_START
+	"	cbnz w9, 1f\n"
+	"	svc #0\n"
+	".org svc_trampoline + 0x1c\n"
+	"	ret\n"                          // DARLING_A64_SVC_CANCEL_END
+	".org svc_trampoline + 0x20\n"
+	"1:	mov x0, #-4\n"                 // DARLING_A64_SVC_CANCEL_EXIT: -LINUX_EINTR
+	"	ret\n"
+	"svc_trampoline_end:\n"
+	".text\n"
+);
+extern const char svc_trampoline[], svc_trampoline_end[];
+
+// Every native arm64 program (a simulator's or Darling's own): libsystem_kernel calls into the page from its first
+// system call on. Not for an emulated 32-bit guest, whose address space is the low 4 GB (i386's commpage is at
+// 0xFFFF0000), nor for code the emulator backend runs.
+static void map_svc_trampoline(const struct load_results* lr)
+{
+	if (lr->cputype != CPU_TYPE_ARM64 || lr->emulated_arm64 || lr->emulated_x86_64 || mldr_emulated32(lr))
+		return;
+	const size_t size = (size_t) sysconf(_SC_PAGESIZE);
+	void* const at = (void*) (uintptr_t) DARLING_A64_SVC_PAGE;
+	void* p = mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if (p != at)
+	{
+		fprintf(stderr, "mldr: can't map the system call page at %p (%s)\n", at, p == MAP_FAILED ? strerror(errno) : "taken");
+		exit(1);
+	}
+	memcpy(p, svc_trampoline, svc_trampoline_end - svc_trampoline);
+	__builtin___clear_cache((char*) p, (char*) p + size);
+	if (mprotect(p, size, PROT_READ | PROT_EXEC) != 0)
+	{
+		fprintf(stderr, "mldr: mprotect of the system call page: %s\n", strerror(errno));
+		exit(1);
+	}
+}
+
+// arm64sim: a Darwin system call made with "svc #0x80" by simulator code is SIGSYS, which libsystem_kernel's sigexc
+// answers as XNU would (emulate_darwin_svc): the shared cache's (IOKit's iokit_user_client_trap) and a program's own
+// (a Unity player's UnityFramework). An arm64 Linux kernel would run it as its own syscall x8, whatever x8 held. The
+// filter traps every system call made from where Mach-O code lives (svc_trampoline.h); Darling's libraries make theirs
+// from the page above, outside that range, and the Linux calls x86Sim's guest shims make there ("svc #0xffe9") are
+// run by the handler.
 static void trap_darwin_svc(void)
 {
-	const uint64_t base = SIM_SHARED_REGION_BASE, end = SIM_SHARED_REGION_BASE + SIM_SHARED_REGION_SIZE;
+	const uint64_t base = DARLING_A64_GUEST_LO, end = DARLING_A64_GUEST_HI;
 	const uint32_t ip_lo = offsetof(struct seccomp_data, instruction_pointer), ip_hi = ip_lo + 4;
 	struct sock_filter filter[] = {
 		/*  0 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -268,6 +322,44 @@ static void trap_darwin_svc(void)
 	// a filter needs no_new_privs without CAP_SYS_ADMIN: a simulator program runs no setuid one
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
 		fprintf(stderr, "mldr: no seccomp filter for the simulator's Darwin system calls (%s)\n", strerror(errno));
+}
+
+// arm64sim: an app holds no file-permission override (x86sim#297), as libarm64jit's drop_dac_caps does on x86-64. In the
+// userns mode (docs/RELEASE.md) the container runs as uid 0 of the holder's user namespace with every capability in
+// it, so an app's chmod 000 file or 555 directory never denied it anything (CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH,
+// CAP_FOWNER), where Apple's simulator runs the app as the Mac's user and iOS as mobile. Apps (and their extensions:
+// a container bundle's executables) and the XCTest agent give those three up, from the bounding set too, before any
+// of their code runs; their files are still their own, so POSIX modes apply as the owner's. Darling's own processes
+// and the runtime's daemons keep them. No-op where the process has none (setuid and rootless Darling: the user's ids).
+// X86SIM_A64_DAC_CAPS=1 keeps them. Capabilities are per thread: mldr has started none yet.
+static void drop_dac_caps(const char* exe)
+{
+	const char* keep = getenv("X86SIM_A64_DAC_CAPS");
+	if (keep != NULL && atoi(keep) == 1)
+		return;
+	const char* b = strrchr(exe, '/');
+	b = b ? b + 1 : exe;
+	if (strstr(exe, "/Containers/Bundle/Application/") == NULL && strcmp(b, "xctest") != 0)
+		return;
+	struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+	struct __user_cap_data_struct d[2];
+	memset(d, 0, sizeof(d));
+	if (syscall(SYS_capget, &h, d) != 0)
+		return;
+	const int caps[] = { CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER }; // all below 32: d[0]
+	uint32_t mask = 0;
+	for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++)
+		mask |= 1u << caps[i];
+	if (!((d[0].effective | d[0].permitted | d[0].inheritable) & mask))
+		return;
+	// the bounding set first (PR_CAPBSET_DROP needs CAP_SETPCAP, which stays): an exec as uid 0 would get them back
+	for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++)
+		prctl(PR_CAPBSET_DROP, caps[i], 0, 0, 0);
+	d[0].effective &= ~mask;
+	d[0].permitted &= ~mask;
+	d[0].inheritable &= ~mask; // (and so from the ambient set)
+	if (syscall(SYS_capset, &h, d) != 0)
+		fprintf(stderr, "mldr: capset: %s\n", strerror(errno));
 }
 
 // arm64sim: X86SIM_A64_GENV_<NAME>=v reaches a simulator program as NAME=v, in place of any other NAME, as libarm64jit
@@ -580,6 +672,7 @@ int main(int argc, char** argv, char** envp)
 	forced_arch = (cpu_type_t) external_guest_cputype;
 	load(filename, forced_arch, false, argv, &mldr_load_results);
 #if defined(__aarch64__)
+	map_svc_trampoline(&mldr_load_results);
 	// arm64sim: a simulator program runs natively here. Its Linux task is named after it, as XNU's p_comm and as
 	// arm64_host_setup names the programs x86-64 translates (x86Sim finds a phone's launchd_sim, SpringBoard, ... by
 	// it); Darling's own programs stay "mldr"
@@ -587,6 +680,7 @@ int main(int argc, char** argv, char** envp)
 	{
 		const char* base = strrchr(filename, '/');
 		prctl(PR_SET_NAME, base ? base + 1 : filename, 0, 0, 0);
+		drop_dac_caps(filename);
 		trap_darwin_svc();
 		apply_guest_env(&mldr_load_results);
 	}
