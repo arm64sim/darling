@@ -19,6 +19,8 @@ struct emu_arm64_region {
 	uintptr_t start;
 	uintptr_t end;
 	int prot;
+	bool dontfork;
+	uint64_t owner;
 };
 
 struct emu_arm64_waiter {
@@ -87,16 +89,36 @@ static void replace(struct emu_arm64_vm* vm, uintptr_t start, uintptr_t end, int
 
 	struct emu_arm64_region next[3];
 	size_t n = 0;
-	if (first < last && vm->regions[first].start < start)
-		next[n++] = (struct emu_arm64_region){vm->regions[first].start, start, vm->regions[first].prot};
+	if (first < last && vm->regions[first].start < start) {
+		next[n] = vm->regions[first];
+		next[n].end = start;
+		++n;
+	}
 	if (present)
-		next[n++] = (struct emu_arm64_region){start, end, prot};
-	if (first < last && vm->regions[last - 1].end > end)
-		next[n++] = (struct emu_arm64_region){end, vm->regions[last - 1].end, vm->regions[last - 1].prot};
+		next[n++] = (struct emu_arm64_region){.start = start, .end = end, .prot = prot};
+	if (first < last && vm->regions[last - 1].end > end) {
+		next[n] = vm->regions[last - 1];
+		next[n].start = end;
+		++n;
+	}
 
 	memmove(vm->regions + first + n, vm->regions + last, (vm->count - last) * sizeof(*vm->regions));
 	memcpy(vm->regions + first, next, n * sizeof(*next));
 	vm->count = first + n + vm->count - last;
+}
+
+// Callers reserve space for both ends before changing the host mappings.
+static void split_region(struct emu_arm64_vm* vm, uintptr_t address)
+{
+	const size_t i = first_overlap(vm, address);
+	if (i == vm->count || vm->regions[i].start >= address)
+		return;
+	memmove(vm->regions + i + 2, vm->regions + i + 1,
+		(vm->count - i - 1) * sizeof(*vm->regions));
+	vm->regions[i + 1] = vm->regions[i];
+	vm->regions[i].end = address;
+	vm->regions[i + 1].start = address;
+	++vm->count;
 }
 
 static bool register_locked(struct emu_arm64_vm* vm, uintptr_t start, size_t size, int prot)
@@ -296,12 +318,40 @@ static long protect_locked(struct emu_arm64_vm* vm, uintptr_t addr, size_t size,
 	cancel_waiters(vm, addr, size);
 	if (mprotect((void*)addr, size, host_prot(prot)) < 0)
 		return -errno;
-	replace(vm, addr, addr + size, prot, true);
+	const uintptr_t end = addr + size;
+	split_region(vm, addr);
+	split_region(vm, end);
+	for (size_t i = first_overlap(vm, addr); i < vm->count && vm->regions[i].start < end; ++i)
+		vm->regions[i].prot = prot;
 	invalidate(vm, addr, size);
 	return 0;
 }
 
-static long unmap_locked(struct emu_arm64_vm* vm, uintptr_t addr, size_t size)
+static long advise_locked(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, int advice)
+{
+	if (!size)
+		return madvise((void*)addr, 0, advice) < 0 ? -errno : 0;
+	if (!page_span(addr, &size))
+		return -EINVAL;
+	if (!access_locked(vm, addr, size, PROT_NONE))
+		return -ENOMEM;
+	if (!reserve_regions(vm))
+		return -ENOMEM;
+
+	const uintptr_t end = addr + size;
+	split_region(vm, addr);
+	split_region(vm, end);
+	// Record each successful change, including when a later mapping fails.
+	for (size_t i = first_overlap(vm, addr); i < vm->count && vm->regions[i].start < end; ++i) {
+		struct emu_arm64_region* region = &vm->regions[i];
+		if (madvise((void*)region->start, region->end - region->start, advice) < 0)
+			return -errno;
+		region->dontfork = advice == MADV_DONTFORK;
+	}
+	return 0;
+}
+
+static long unmap_locked(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, uint64_t owner)
 {
 	if (!page_span(addr, &size))
 		return -EINVAL;
@@ -313,6 +363,10 @@ static long unmap_locked(struct emu_arm64_vm* vm, uintptr_t addr, size_t size)
 	for (size_t i = first_overlap(vm, addr); i < vm->count && vm->regions[i].start < end; i = first_overlap(vm, addr)) {
 		const uintptr_t start = vm->regions[i].start > addr ? vm->regions[i].start : addr;
 		const uintptr_t limit = vm->regions[i].end < end ? vm->regions[i].end : end;
+		if (owner && vm->regions[i].owner != owner) {
+			addr = limit;
+			continue;
+		}
 		cancel_waiters(vm, start, limit - start);
 		if (munmap((void*)start, limit - start) < 0)
 			return -errno;
@@ -344,7 +398,18 @@ void emu_arm64_vm_fork_lock(struct emu_arm64_vm* vm)
 void emu_arm64_vm_fork_finish(struct emu_arm64_vm* vm, bool child)
 {
 	if (child) {
-		// Futex waiters belong to the parent threads; mappings are inherited.
+		// The host omitted these mappings. Drop their guest permissions and
+		// any translations still cached by the surviving CPU.
+		size_t inherited = 0;
+		for (size_t i = 0; i < vm->count; ++i) {
+			const struct emu_arm64_region region = vm->regions[i];
+			if (region.dontfork)
+				invalidate(vm, region.start, region.end - region.start);
+			else
+				vm->regions[inherited++] = region;
+		}
+		vm->count = inherited;
+		// Futex waiters belong to the parent threads.
 		vm->waiters = NULL;
 		vm->wait_changed = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
 		vm->wait_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
@@ -535,6 +600,80 @@ long emu_arm64_vm_map(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, int 
 	return result;
 }
 
+long emu_arm64_vm_map_owned(struct emu_arm64_vm* vm, size_t size, const void* initial, int prot, uint64_t* owner)
+{
+	lock_vm(vm, true);
+	long result = -ENOSPC;
+	if (vm->next_owner < UINT64_MAX) {
+		result = map_locked(vm, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (result >= 0) {
+			*owner = ++vm->next_owner;
+			vm->regions[first_overlap(vm, result)].owner = *owner;
+			if (initial)
+				memcpy((void*)(uintptr_t)result, initial, size);
+			const long error = protect_locked(vm, result, size, prot);
+			if (error < 0) {
+				unmap_locked(vm, result, size, *owner);
+				result = error;
+			}
+		}
+	}
+	unlock_vm(vm);
+	return result;
+}
+
+static bool owns_locked(struct emu_arm64_vm* vm, uintptr_t address, size_t size, uint64_t owner, int prot)
+{
+	if (!owner || !size || size > UINTPTR_MAX - address)
+		return false;
+	const uintptr_t end = address + size;
+	for (size_t i = first_overlap(vm, address); address < end && i < vm->count; ++i) {
+		const struct emu_arm64_region* region = &vm->regions[i];
+		if (region->start > address || region->owner != owner || (region->prot & prot) != prot)
+			break;
+		address = region->end;
+	}
+	return address >= end;
+}
+
+bool emu_arm64_vm_owns(struct emu_arm64_vm* vm, uintptr_t address, size_t size, uint64_t owner)
+{
+	lock_vm(vm, false);
+	const bool result = owns_locked(vm, address, size, owner, PROT_NONE);
+	unlock_vm(vm);
+	return result;
+}
+
+bool emu_arm64_vm_read_owned(struct emu_arm64_vm* vm, uintptr_t address, void* data, size_t size, uint64_t owner)
+{
+	lock_vm(vm, false);
+	const bool result = owns_locked(vm, address, size, owner, PROT_READ);
+	if (result)
+		memcpy(data, (const void*)address, size);
+	unlock_vm(vm);
+	return result;
+}
+
+bool emu_arm64_vm_write_owned(struct emu_arm64_vm* vm, uintptr_t address, const void* data, size_t size, uint64_t owner)
+{
+	lock_vm(vm, true);
+	const bool result = owns_locked(vm, address, size, owner, PROT_WRITE);
+	if (result)
+		memcpy((void*)address, data, size);
+	unlock_vm(vm);
+	return result;
+}
+
+long emu_arm64_vm_unmap_owned(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, uint64_t owner)
+{
+	if (!owner)
+		return -EINVAL;
+	lock_vm(vm, true);
+	const long result = unmap_locked(vm, addr, size, owner);
+	unlock_vm(vm);
+	return result;
+}
+
 long emu_arm64_vm_protect(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, int prot)
 {
 	lock_vm(vm, true);
@@ -543,10 +682,20 @@ long emu_arm64_vm_protect(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, 
 	return result;
 }
 
+long emu_arm64_vm_advise(struct emu_arm64_vm* vm, uintptr_t addr, size_t size, int advice)
+{
+	if (advice != MADV_DONTFORK && advice != MADV_DOFORK)
+		return -ENOSYS;
+	lock_vm(vm, true);
+	const long result = advise_locked(vm, addr, size, advice);
+	unlock_vm(vm);
+	return result;
+}
+
 long emu_arm64_vm_unmap(struct emu_arm64_vm* vm, uintptr_t addr, size_t size)
 {
 	lock_vm(vm, true);
-	const long result = unmap_locked(vm, addr, size);
+	const long result = unmap_locked(vm, addr, size, 0);
 	unlock_vm(vm);
 	return result;
 }

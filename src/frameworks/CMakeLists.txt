@@ -21,6 +21,7 @@ if (COMPONENT_cli OR COMPONENT_dev_gui_common)
 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_gui_common")
 
 	darling_add_unit(fw-CoreServices CoreServices)
+	add_subdirectory(LightweightCodeRequirements)
 
 	# secd (part of Security, which is built for CLI as well) links CoreData.
 	# When Cocotron's CoreData is not being built, use the stub instead.
@@ -103,6 +104,14 @@ if (COMPONENT_gui)
 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "gui")
 
 	darling_add_unit(fw-OpenGL OpenGL)
+	# QuickDraw 3D RAVE (PowerPC programs of the classic Mac OS), on OpenGL
+	darling_add_unit(fw-RAVE RAVE)
+	# Quesa: the QuickDraw 3D API for the PowerPC guest (nothing is built without DARLING_PPC)
+	if (DARLING_PPC)
+		darling_add_unit(fw-Quesa Quesa)
+	endif ()
+	# InputSprocket, the input abstraction of classic Mac OS games (PowerPC programs only)
+	darling_add_unit(fw-InputSprocket InputSprocket)
 	darling_add_unit(gui-cluster ImageIO)
 	darling_add_unit(fw-UIKit UIKit)
 	# iOS's OpenGL ES is the host's (EGL and GLES), reached through mldr.
@@ -115,6 +124,7 @@ endif()
 if (COMPONENT_gui_stubs)
 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "gui_stubs")
 
+	darling_add_unit(fw-Accessibility Accessibility)
 	darling_add_unit(fw-AddressBook AddressBook)
 	darling_add_unit(fw-AGL AGL)
 	darling_add_unit(fw-AuthenticationServices AuthenticationServices)
@@ -176,6 +186,7 @@ if (COMPONENT_gui_stubs)
 	darling_add_unit(fw-VideoDecodeAcceleration VideoDecodeAcceleration)
 	darling_add_unit(fw-Vision Vision)
 	darling_add_unit(fw-VisionKit VisionKit)
+	add_subdirectory(ImmersiveMediaSupport)
 	add_subdirectory(WidgetKit)
 endif()
 
@@ -186,6 +197,13 @@ if (COMPONENT_dev_gui_common AND NOT COMPONENT_webkit)
 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_common")
 
 	# stub
+	darling_add_unit(fw-WebKit WebKit)
+endif()
+
+# 32-bit applications need an i386 WebKit.framework too, and the real WebKit does not build for
+# i386. With the webkit component, the stub is built for the i386 slice alone, and the real
+# build joins it to the framework binary (see src/external/WebKit/darling).
+if (COMPONENT_webkit AND "i386" IN_LIST DARLING_ARCHS)
 	darling_add_unit(fw-WebKit WebKit)
 endif()
 
