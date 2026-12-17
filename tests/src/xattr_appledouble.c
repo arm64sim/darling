@@ -322,6 +322,52 @@ static void test_large_resource_fork(void)
 	free(back);
 }
 
+// A fork written in pieces at increasing positions (an asset extractor writing compressed data, x86sim#665) is written
+// where it is in the "._" file, as xnu writes it: the same file grows, nothing is rewritten. Before, every piece wrote
+// a new "._" file of the whole fork, so 8 MB in 64 KB pieces wrote 540 MB.
+static void test_resource_fork_in_pieces(void)
+{
+	const char* f = P("pieces");
+	const size_t piece = 65536, total = 8u << 20;
+	unsigned char* fork = pattern(total, 5);
+	unsigned char* back = malloc(total);
+	unsigned char small[16];
+	struct stat st0, st;
+	char side[160];
+	size_t off;
+	int moved = 0;
+
+	make_file("pieces", "data");
+	snprintf(side, sizeof(side), "%s/._pieces", g_dir);
+
+	// the first pieces may fit the host and go to the sidecar once they no longer do
+	for (off = 0; off < 4 * piece; off += piece)
+		CHECK(setxattr(f, RF, fork + off, piece, (u_int32_t) off, 0) == 0);
+	CHECK(stat(side, &st0) == 0);
+	for (; off < total; off += piece)
+	{
+		CHECK(setxattr(f, RF, fork + off, piece, (u_int32_t) off, 0) == 0);
+		if (stat(side, &st) != 0 || st.st_ino != st0.st_ino)
+			moved = 1;
+	}
+	CHECK(!moved);
+	CHECK(stat(side, &st) == 0 && st.st_size >= (off_t) total && st.st_size < (off_t) total + 8192);
+	CHECK(getxattr(f, RF, NULL, 0, 0, 0) == (ssize_t) total);
+	CHECK(getxattr(f, RF, back, total, 0, 0) == (ssize_t) total && !memcmp(back, fork, total));
+	CHECK(getxattr(f, RF, small, 16, 5000000, 0) == 16 && !memcmp(small, fork + 5000000, 16));
+
+	// the other attributes of the sidecar are still there after the fork grew beside them
+	CHECK(setxattr(f, "com.example.big", fork, 100000, 0, 0) == 0);
+	CHECK(setxattr(f, RF, "tail", 4, (u_int32_t) total, 0) == 0);
+	CHECK(getxattr(f, "com.example.big", back, 100000, 0, 0) == 100000 && !memcmp(back, fork, 100000));
+	CHECK(getxattr(f, RF, small, 16, (u_int32_t) total - 2, 0) == 6 && !memcmp(small + 2, "tail", 4));
+
+	CHECK(unlink(f) == 0);
+	CHECK(!dir_has("._pieces"));
+	free(fork);
+	free(back);
+}
+
 static void test_large_named_attribute(void)
 {
 	const char* f = P("b");
@@ -702,6 +748,7 @@ int main(void)
 	}
 
 	test_large_resource_fork();
+	test_resource_fork_in_pieces();
 	test_large_named_attribute();
 	test_native_attributes_stay_native();
 	test_sidecar_follows_its_file();
