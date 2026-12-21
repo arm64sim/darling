@@ -590,6 +590,53 @@ static const char* arm64_host_setup(struct load_results* lr)
 		snprintf(linux_path, sizeof(linux_path), "%s", exe);
 	return linux_path;
 }
+
+// The arm64 program's identity in place of arm64host's (load() took the runner's): XNU's p_platform and p_uuid, from
+// its arm64 slice's LC_BUILD_VERSION (or LC_VERSION_MIN_*) and LC_UUID. proc_pidinfo answers them (PROC_PIDPLATFORMINFO,
+// PROC_PIDUNIQIDENTIFIERINFO): containermanagerd takes a client of platform 1 (macOS) for a Mac app and names its new
+// data container after the bundle id instead of a UUID (installd then fails: INVALID_CONTAINER_OBJECT), and logd keys
+// a process's log records by the UUID.
+static uint32_t mldr_legacy_platform(uint32_t command, cpu_type_t cpu); // loader.c
+static void arm64_exe_identity(const char* path, struct load_results* lr)
+{
+	static uint8_t head[MLDR_FAT_MAX_HEADER];
+	struct mldr_fat_slice slice = { 0 };
+	struct mach_header_64 mh;
+	uint64_t size;
+	size_t len = read_head(path, head, sizeof(head), &size);
+	uint8_t uuid[16] = { 0 };
+	uint32_t platform = 0;
+
+	if (len < 4 || (mldr_fat_is_magic(head) &&
+	    mldr_fat_select(head, len, size, NULL, CPU_TYPE_ARM64, CPU_TYPE_ARM64, 0, &slice) != MLDR_FAT_OK))
+		return;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	if (pread(fd, &mh, sizeof(mh), slice.offset) == sizeof(mh) && mh.magic == MH_MAGIC_64 &&
+	    mh.cputype == CPU_TYPE_ARM64 && mh.sizeofcmds <= 1 << 20) {
+		uint8_t* cmds = malloc(mh.sizeofcmds);
+		if (cmds && pread(fd, cmds, mh.sizeofcmds, slice.offset + sizeof(mh)) == (ssize_t) mh.sizeofcmds) {
+			for (uint32_t i = 0, p = 0; i < mh.ncmds && p + sizeof(struct load_command) <= mh.sizeofcmds; i++) {
+				const struct load_command* lc = (const struct load_command*) (cmds + p);
+				if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > mh.sizeofcmds - p)
+					break;
+				if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command))
+					memcpy(uuid, ((const struct uuid_command*) lc)->uuid, sizeof(uuid));
+				else if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(struct build_version_command))
+					platform = ((const struct build_version_command*) lc)->platform;
+				else if (platform == 0 && (lc->cmd == LC_VERSION_MIN_MACOSX || lc->cmd == LC_VERSION_MIN_IPHONEOS ||
+				         lc->cmd == LC_VERSION_MIN_TVOS || lc->cmd == LC_VERSION_MIN_WATCHOS))
+					platform = mldr_legacy_platform(lc->cmd, CPU_TYPE_ARM64);
+				p += lc->cmdsize;
+			}
+			memcpy(lr->uuid, uuid, sizeof(uuid));
+			lr->platform = platform;
+		}
+		free(cmds);
+	}
+	close(fd);
+}
 #endif
 static unsigned int inherited_nofile[2];
 static bool have_inherited_nofile = false;
@@ -689,6 +736,10 @@ int main(int argc, char** argv, char** envp)
 		trap_darwin_svc();
 		apply_guest_env(&mldr_load_results);
 	}
+#endif
+#ifdef __x86_64__
+	if (arm64_exe != NULL)
+		arm64_exe_identity(arm64_exe, &mldr_load_results);
 #endif
 
 	// this was previously necessary when we were loading the binary from the LKM
