@@ -60,6 +60,10 @@ enum launcher_privilege
 // environment plays no part.
 enum launcher_privilege launcherClassifyPrivilege(bool euidRoot, bool secureExec, bool capabilities);
 
+// Whether a DARLING_NONROOT or DARLING_ROOTLESS setting enables its mode: a value that starts with
+// '1', 't' or 'T'. Any other value, including an empty one, does not.
+bool launcherSettingEnabled(const char* value);
+
 // Chooses the mode from whether the process has root's power and from the
 // DARLING_NONROOT and DARLING_ROOTLESS settings (a value starting with '1', 't' or
 // 'T' enables one; DARLING_NONROOT wins if both are set).
@@ -100,5 +104,13 @@ const char* launcherPickLoginName(const char* login, const char* userEnv, bool u
 // can run here (fuseOverlayfsUsable: the tool is found and /dev/fuse can be opened), then the
 // copy, which works anywhere. Returns NULL after the copy: there is nothing left to try.
 const char* launcherNextFsMode(const char* failed, bool fuseOverlayfsUsable);
+
+// The filesystem mode to try first instead of the recorded one: the kernel's overlayfs once more
+// when the prefix records fuse-overlayfs that Darling fell back to (chosen: the user picked the
+// recorded mode). The kernel's overlayfs may have failed only for a while (the prefix's
+// filesystem briefly on FUSE, as a home directory being mounted), and a prefix would otherwise
+// stay on the fallback for good. A copy is not tried again: the files copied into the prefix
+// would then hide the system's own. Returns NULL to use the recorded mode.
+const char* launcherRetryFsMode(const char* recorded, bool chosen);
 
 #endif
