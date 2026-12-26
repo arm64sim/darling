@@ -70,6 +70,7 @@
 #include "mach_excServer.h"
 
 /* We shouldn't be including these */
+#include "bootstrap.h"
 #include "launch.h"
 #include "launchd.h"
 #include "core.h"
