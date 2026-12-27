@@ -2049,7 +2049,7 @@ static OSErr makeFSRefFromHFSPath(const FSRefParam* param, std::string& out)
 	{
 		size_t colon = name.find(':');
 		FSVolume vol;
-		if (!fsVolumeByName(name.substr(0, colon), vol))
+		if (!fsVolumeByName(bsdNameOfHFSName(name.substr(0, colon)), vol))
 			return nsvErr;
 		path = vol.mountPoint;
 		pos = colon + 1;
@@ -2084,13 +2084,11 @@ static OSErr makeFSRefFromHFSPath(const FSRefParam* param, std::string& out)
 			size_t slash = path.find_last_of('/');
 			path = (slash == std::string::npos || slash == 0) ? std::string("/") : path.substr(0, slash);
 		}
-		else if (component.find('/') != std::string::npos)
-			return fnfErr;
 		else
 		{
 			if (path.empty() || path.back() != '/')
 				path += '/';
-			path += component;
+			path += bsdNameOfHFSName(component);
 		}
 	}
 
@@ -2577,7 +2575,7 @@ std::string fsSpecDirectory(SInt16 vRefNum, SInt32 dirID, bool* ok)
 bool fsSpecIsRootName(ConstStr255Param name, FSVolume* volume)
 {
 	FSVolume vol;
-	if (!name || name[0] == 0 || !fsVolumeByName(hfsNameToUTF8(name + 1, name[0]), vol))
+	if (!name || name[0] == 0 || !fsVolumeByName(bsdNameOfHFSName(hfsNameToUTF8(name + 1, name[0])), vol))
 		return false;
 	if (volume)
 		*volume = vol;
@@ -2587,7 +2585,7 @@ bool fsSpecIsRootName(ConstStr255Param name, FSVolume* volume)
 // The root directory of a volume is described by the volume's name, with fsRtParID as its parent.
 void fillRootFSSpec(FSSpec* spec, const FSVolume& volume)
 {
-	const std::string name = utf8ToHFSName(volume.name);
+	const std::string name = utf8ToHFSName(hfsNameOfBSDName(volume.name));
 	const size_t length = std::min<size_t>(name.size(), sizeof(spec->name) - 1);
 
 	memset(spec, 0, sizeof(*spec));
