@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <semaphore.h>
+#include <time.h>
 #include <locale.h>
 #include <unistd.h>
 #include "elfcalls.h"
@@ -17,6 +18,20 @@
 #include <limits.h>
 
 #include <darlingserver/rpc.h>
+
+// arm64sim: sem_wait() that a signal's handler ends with EINTR even with SA_RESTART, as XNU's: Linux restarts a futex wait
+// without a timeout by itself, so this one has one that never comes. libsystem_kernel's sem_wait.c goes on waiting when
+// the handler was Darling's own.
+static int sem_wait_interruptible(sem_t* sem)
+{
+	static const struct timespec never = { 0x7fffffff, 0 };
+	int ret;
+
+	do
+		ret = sem_clockwait(sem, CLOCK_MONOTONIC, &never);
+	while (ret == -1 && errno == ETIMEDOUT);
+	return ret;
+}
 
 static void* dlopen_simple(const char* name)
 {
@@ -163,7 +178,7 @@ void elfcalls_make(struct elf_calls* calls)
 	calls->sysconf = sysconf;
 
 	*((void**)&calls->sem_open) = sem_open;
-	*((void**)&calls->sem_wait) = sem_wait;
+	*((void**)&calls->sem_wait) = sem_wait_interruptible;
 	*((void**)&calls->sem_trywait) = sem_trywait;
 	*((void**)&calls->sem_post) = sem_post;
 	*((void**)&calls->sem_close) = sem_close;

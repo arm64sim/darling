@@ -419,6 +419,26 @@ static void apply_guest_env(struct load_results* lr)
 	lr->envp = out;
 	lr->envc = k;
 }
+
+// arm64sim: launchd_sim starts every job as xpcproxy_sim, which sets the job up and becomes its program. It needs
+// libSystem and libobjc; the device's DYLD_INSERT_LIBRARIES (libsimshim, libsimaudio) made dyld load some 400 images
+// more, for each job. There the variable goes under the name apply_guest_env() gives back in the job's program.
+// libarm64jit hides it too (x86Sim e9aa53b4). X86SIM_A64_PROXY_INSERT=1: xpcproxy_sim loads them.
+static void hold_injected(const char* exe, struct load_results* lr)
+{
+	static const char var[] = "DYLD_INSERT_LIBRARIES=", pre[] = "X86SIM_A64_GENV_";
+	const char* base = strrchr(exe, '/');
+	const char* off = getenv("X86SIM_A64_PROXY_INSERT");
+
+	if (strcmp(base ? base + 1 : exe, "xpcproxy_sim") != 0 || (off != NULL && atoi(off) == 1))
+		return;
+	for (int i = 0; i < lr->envc && lr->envp[i] != NULL; i++)
+	{
+		char* held;
+		if (strncmp(lr->envp[i], var, sizeof(var) - 1) == 0 && asprintf(&held, "%s%s", pre, lr->envp[i]) > 0)
+			lr->envp[i] = held;
+	}
+}
 #endif
 
 static void reserve_sim_shared_region(char** argv, char** envp)
@@ -746,6 +766,7 @@ int main(int argc, char** argv, char** envp)
 		drop_dac_caps(filename);
 		trap_darwin_svc();
 		apply_guest_env(&mldr_load_results);
+		hold_injected(filename, &mldr_load_results);
 	}
 #endif
 #ifdef __x86_64__
