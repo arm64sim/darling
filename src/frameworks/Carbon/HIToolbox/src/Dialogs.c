@@ -37,7 +37,8 @@
 // record, which GetDialogTextEditHandle() returns: it is moved over the item that has the focus (SelectDialogItemText(),
 // a click, Tab) and gets the text of the item, which gets the text back when the focus goes or the text is asked for.
 //
-// Not available: the color tables of 'dctb' and 'actb' resources (dialogs are drawn with the theme's colors), the
+// Of the color tables of 'dctb' and 'actb' resources the content color is applied (the frame and controls keep the
+// theme's colors). Not available: the item color tables of 'ictb' resources, the
 // alert icons and sounds, and the later stages of an alert (each alert is at stage 1).
 
 #include <HIToolbox/Dialogs.h>
@@ -48,6 +49,7 @@
 #include <HIToolbox/MacWindows.h>
 #include "ControlsInternal.h"
 #include "HIToolboxPrivate.h"
+#include "HIToolboxInternal.h"
 #include <CarbonCore/MacErrors.h>
 #include <CarbonCore/MacMemory.h>
 #include <CarbonCore/MacRecordHeap.h>
@@ -139,11 +141,17 @@ typedef struct Dialog
 	int teItem;						// the item the record is over, or -1
 	Handle ownedItems;				// the list of items NewDialog() was given: the dialog owns it
 	SInt16 alertIcon;				// the icon drawn in the corner of a standard alert, or -1
+	bool marksDefault;				// an alert, or SetDialogDefaultItem() was called: the default button is shown as such
 	SInt16 timeoutButton;			// SetDialogTimeout()
 	UInt32 timeoutSeconds;
 	UInt32 timeoutStart;
 	EventMask eventMask;
 	bool tracksCursor;
+	// CreateStandardSheet(): where the command of the button that closes the sheet goes
+	EventTargetRef notifyTarget;
+	EventHandlerRef sheetHandler;
+	EventLoopTimerRef sheetTimer;	// the button that was hit is being acted on
+	UInt32 sheetCommand;
 	struct Dialog* next;
 } Dialog;
 
@@ -174,6 +182,18 @@ static void syncRecordFields(Dialog* d)
 }
 
 static Dialog* g_dialogs;
+// A program of the classic Mac OS (68k, or a fragment that imports InterfaceLib and not CarbonLib)
+static bool g_classicProgram;
+
+void _HIDialogsSetClassicProgram(Boolean classic)
+{
+	g_classicProgram = classic;
+}
+
+Boolean _HIDialogsClassicProgram(void)
+{
+	return g_classicProgram;
+}
 static SInt16 g_dialogFont;
 static SInt16 g_alertStage;
 static unsigned char g_paramText[4][256];
@@ -210,14 +230,15 @@ static DialogItem* itemOf(Dialog* d, DialogItemIndex itemNo)
 	return d && itemNo >= 1 && itemNo <= d->count ? &d->items[itemNo - 1] : NULL;
 }
 
-// The item whose text or control is the handle GetDialogItem() returned
+// The item that the handle names: the one GetDialogItem() gives, or the control GetDialogItemAsControl() gives, which a program passes to
+// GetDialogItemText() and SetDialogItemText() when the dialog has an embedding hierarchy (Dialog Manager Reference, SetDialogItemText)
 static DialogItem* itemOfHandle(Handle h, Dialog** owner)
 {
 	for (Dialog* d = g_dialogs; d && h; d = d->next)
 	{
 		for (int i = 0; i < d->count; i++)
 		{
-			if (d->items[i].text == h || (Handle) d->items[i].control == h)
+			if (d->items[i].text == h || (Handle) d->items[i].control == h || (Handle) d->items[i].data == h)
 			{
 				if (owner)
 					*owner = d;
@@ -236,6 +257,20 @@ static unsigned kindOf(const DialogItem* item)
 static bool isHidden(const DialogItem* item)
 {
 	return item->bounds.left >= kHiddenOffset / 2;
+}
+
+// An item that is not on view: hidden itself (HideDialogItem), or with a control embedded in a control that is hidden (Control Manager
+// Reference: a hidden control's embedded controls are hidden with it). The Dialog Manager neither draws nor finds such an item.
+static bool isConcealed(const DialogItem* item)
+{
+	if (isHidden(item))
+		return true;
+	for (ControlRef c = item->control ? item->control : item->data; c; c = HIViewGetSuperview(c))
+	{
+		if (!IsControlVisible(c))
+			return true;
+	}
+	return false;
 }
 
 static bool isTextItem(const DialogItem* item)
@@ -708,7 +743,7 @@ static CGContextRef beginContext(CGrafPtr port)
 		return NULL;
 	GetPortBounds(port, &bounds);
 	CGContextSaveGState(ctx);
-	CGContextTranslateCTM(ctx, -bounds.left, bounds.bottom);
+	CGContextTranslateCTM(ctx, 0, bounds.bottom - bounds.top);
 	CGContextScaleCTM(ctx, 1, -1);
 	return ctx;
 }
@@ -725,8 +760,22 @@ static CGRect cgRect(const Rect* r)
 }
 
 // An 'ICON' resource: 32 by 32 pixels, one bit each, scaled to the rectangle
+// Whether there is a 'cicn' resource of that ID
+static bool hasColorIcon(SInt16 id)
+{
+	Size size = 0;
+	unsigned char* icon = copyResource('cicn', id, &size);
+
+	free(icon);
+	return icon != NULL;
+}
+
 static void drawIcon(CGContextRef ctx, const DialogItem* item)
 {
+	// a color icon is plotted with QuickDraw instead
+	if (hasColorIcon(item->resourceID))
+		return;
+
 	Size size;
 	unsigned char* checked = _HICopyClassicResource('ICON', item->resourceID, &size);
 	Handle icon = checked ? NULL : GetResource('ICON', item->resourceID);
@@ -758,6 +807,33 @@ static void drawIcon(CGContextRef ctx, const DialogItem* item)
 	free(checked);
 }
 
+// The bold outline of the default button of a classic program: a round-cornered frame with a pen of 3 pixels whose outer edge is 4
+// pixels outside the button, its corner diameter half the frame's height and 2; gray while the button cannot be used ("Macintosh
+// Toolbox Essentials", "Using an Application-Defined Item to Draw the Bold Outline for a Default Button"). The Dialog Manager
+// draws it in alerts (same book) and for the item of SetDialogDefaultItem() (Dialog Manager Reference), in no other dialog.
+static void drawDefaultOutline(CGContextRef ctx, Dialog* d, DialogItem* item)
+{
+	CGRect frame = CGRectInset(cgRect(&item->bounds), -4, -4);
+	CGFloat radius = (floor(frame.size.height / 2) + 2) / 2;
+	CGFloat shade = IsControlEnabled(item->control) && IsWindowHilited(d->window) ? 0 : 0.5;
+	CGPathRef path = CGPathCreateWithRoundedRect(CGRectInset(frame, 1.5, 1.5), radius - 1.5, radius - 1.5, NULL);
+
+	CGContextSetRGBStrokeColor(ctx, shade, shade, shade, 1);
+	CGContextSetLineWidth(ctx, 3);
+	CGContextAddPath(ctx, path);
+	CGContextStrokePath(ctx);
+	CGPathRelease(path);
+}
+
+// Another program's default button is the window's default button, which its control draws
+static void markDefaultButton(Dialog* d)
+{
+	DialogItem* item = d->defaultItem > 0 && d->defaultItem <= d->count ? &d->items[d->defaultItem - 1] : NULL;
+
+	if (!g_classicProgram && d->marksDefault)
+		SetWindowDefaultButton(d->window, item && kindOf(item) == kButtonDialogItem ? item->control : NULL);
+}
+
 // The items the Dialog Manager draws (not the controls), into the dialog's port; only: one item, or -1 for all
 static void drawItems(Dialog* d, int only)
 {
@@ -769,7 +845,7 @@ static void drawItems(Dialog* d, int only)
 	GetPort(&saved);
 	SetPort((GrafPtr) port);
 
-	// What QuickDraw draws: pictures and user items, each clipped to its rectangle
+	// What QuickDraw draws: pictures, color icons and user items, each clipped to its rectangle
 	RgnHandle clip = NewRgn();
 
 	GetClip(clip);
@@ -777,7 +853,7 @@ static void drawItems(Dialog* d, int only)
 	{
 		DialogItem* item = &d->items[i];
 
-		if ((only >= 0 && i != only) || isHidden(item))
+		if ((only >= 0 && i != only) || isConcealed(item))
 			continue;
 		if (kindOf(item) == picItem)
 		{
@@ -790,6 +866,16 @@ static void drawItems(Dialog* d, int only)
 			SetClip(clip);
 			if (checked)
 				DisposeHandle(checked);
+		}
+		else if (kindOf(item) == iconItem && hasColorIcon(item->resourceID))
+		{
+			CIconHandle icon = GetCIcon(item->resourceID);
+
+			if (icon)
+			{
+				PlotCIcon(&item->bounds, icon);
+				DisposeCIcon(icon);
+			}
 		}
 		else if (kindOf(item) == userItem && item->proc)
 			InvokeUserItemUPP(refOf(d), (DialogItemIndex) (i + 1), item->proc);
@@ -815,7 +901,7 @@ static void drawItems(Dialog* d, int only)
 			DialogItem* item = &d->items[i];
 			unsigned char text[256], shown[256];
 
-			if ((only >= 0 && i != only) || isHidden(item))
+			if ((only >= 0 && i != only) || isConcealed(item))
 				continue;
 			if (kindOf(item) == editText && d->te && d->teItem == i)
 			{
@@ -865,13 +951,9 @@ static void drawItems(Dialog* d, int only)
 			}
 			else if (kindOf(item) == iconItem)
 				drawIcon(ctx, item);
-			else if (i + 1 == d->defaultItem && item->control && kindOf(item) == kButtonDialogItem)
-			{
-				// The outline of the default button
-				CGContextSetRGBStrokeColor(ctx, 0, 0, 0, 1);
-				CGContextSetLineWidth(ctx, 3);
-				CGContextStrokeRect(ctx, CGRectInset(cgRect(&item->bounds), -2.5, -2.5));
-			}
+			else if (g_classicProgram && d->marksDefault && i + 1 == d->defaultItem && item->control &&
+				kindOf(item) == kButtonDialogItem)
+				drawDefaultOutline(ctx, d, item);
 		}
 		if (font)
 			CFRelease(font);
@@ -887,7 +969,7 @@ static void redrawItem(Dialog* d, int index)
 	CGrafPtr port = GetWindowPort(d->window);
 	GrafPtr saved = NULL;
 
-	if (!port || !IsWindowVisible(d->window) || isHidden(item))
+	if (!port || !IsWindowVisible(d->window) || isConcealed(item))
 		return;
 	if (item->control)
 	{
@@ -947,26 +1029,47 @@ void UpdateDialog(DialogRef theDialog, RgnHandle updateRgn)
 
 #pragma mark Events
 
-// The first item that contains the point (local coordinates), from 0, or -1
+// How deep the control of an item is in the embedding hierarchy of the window
+static int embeddingDepth(const DialogItem* item)
+{
+	int depth = 0;
+
+	for (ControlRef c = item->control ? item->control : item->data; c; c = HIViewGetSuperview(c))
+		depth++;
+	return depth;
+}
+
+// The item that contains the point (local coordinates), from 0, or -1: of the items on view there, the one whose control is embedded
+// deepest, and of those the first. Where no control is embedded in another, that is the first item that contains the point, as the
+// linear search of the item list finds it (Dialog Manager Reference, FindDialogItem).
 DialogItemIndexZeroBased FindDialogItem(DialogRef theDialog, Point thePt)
 {
 	Dialog* d = dialogOf(theDialog);
+	int found = -1, foundDepth = 0;
 
 	for (int i = 0; d && i < d->count; i++)
 	{
 		const Rect* r = &d->items[i].bounds;
 
-		if (!isHidden(&d->items[i]) && thePt.h >= r->left && thePt.h < r->right && thePt.v >= r->top && thePt.v < r->bottom)
-			return (DialogItemIndexZeroBased) i;
+		if (!isConcealed(&d->items[i]) && thePt.h >= r->left && thePt.h < r->right && thePt.v >= r->top && thePt.v < r->bottom)
+		{
+			int depth = embeddingDepth(&d->items[i]);
+
+			if (found < 0 || depth > foundDepth)
+			{
+				found = i;
+				foundDepth = depth;
+			}
+		}
 	}
-	return -1;
+	return (DialogItemIndexZeroBased) found;
 }
 
 static bool isEnabled(Dialog* d, DialogItemIndex itemNo)
 {
 	DialogItem* item = itemOf(d, itemNo);
 
-	return item && !(item->type & itemDisable) && !isHidden(item);
+	return item && !(item->type & itemDisable) && !isConcealed(item);
 }
 
 static void setFocus(Dialog* d, int index)
@@ -1052,7 +1155,7 @@ static DialogItemIndex keyItem(Dialog* d, unsigned char ch, UInt32 modifiers, bo
 		{
 			int i = (d->focus + k) % d->count;
 
-			if (kindOf(&d->items[i]) == editText && !isHidden(&d->items[i]))
+			if (kindOf(&d->items[i]) == editText && !isConcealed(&d->items[i]))
 			{
 				setFocus(d, i);
 				break;
@@ -1424,6 +1527,10 @@ static void discard(Dialog* d)
 {
 	if (d->handler)
 		RemoveEventHandler(d->handler);
+	if (d->sheetHandler)
+		RemoveEventHandler(d->sheetHandler);
+	if (d->sheetTimer)
+		RemoveEventLoopTimer(d->sheetTimer);
 	if (d->window && IsValidWindowPtr(d->window))
 		DisposeWindow(d->window);
 	disposeItems(d);
@@ -1572,8 +1679,14 @@ static OSStatus addItems(Dialog* d, const unsigned char* raw, Size size, bool bi
 				status = CreatePictureControl(d->window, &item->bounds, &(ControlButtonContentInfo) { kControlContentPictRes, { item->resourceID } }, true, &item->data);
 				break;
 			case iconItem:
-				status = CreateIconControl(d->window, &item->bounds, &(ControlButtonContentInfo) { kControlContentICONRes, { item->resourceID } }, true, &item->data);
+			{
+				// a 'cicn' resource of the item's ID is drawn instead of the 'ICON' of that ID (Macintosh Toolbox Essentials, Dialog Manager,
+				// icon items)
+				ControlContentType kind = hasColorIcon(item->resourceID) ? kControlContentCIconRes : kControlContentICONRes;
+
+				status = CreateIconControl(d->window, &item->bounds, &(ControlButtonContentInfo) { kind, { item->resourceID } }, true, &item->data);
 				break;
+			}
 			case userItem:
 				status = CreateUserPaneControl(d->window, &item->bounds, 0, &item->data);
 				break;
@@ -1664,6 +1777,13 @@ static Dialog* makeDialogOfItems(const Rect* bounds, WindowClass cls, WindowAttr
 		return NULL;
 	}
 #ifndef __LP64__
+	// The font of SetDialogFont is the font of the dialog's graphics port, so it is also that of what the program draws in the dialog
+	// (Inside Macintosh volume I, Dialog Manager, SetDAFont)
+	GrafPtr saved;
+	GetPort(&saved);
+	SetPortWindowPort(d->window);
+	TextFont(d->font);
+	SetPort(saved);
 	// Like the windows of NewWindow, the program gets the events of a dialog (WaitNextEvent) and passes them on to
 	// DialogSelect; a modal dialog is run by ModalDialog, which takes them itself
 	_HIWindowSetClassic(d->window);
@@ -1752,6 +1872,10 @@ DialogRef GetNewDialog(SInt16 dialogID, void* dStorage, WindowRef behind)
 			SRefCon refCon = (SRefCon) (uintptr_t) ((UInt32) be16(raw + 14) << 16 | be16(raw + 16));
 
 			d = makeDialog(&bounds, cls, attributes, raw + 20, (SInt16) be16(raw + 18), position, raw[10] != 0, behind, refCon, (SInt16) be16(raw + 8));
+			// The dialog color table of the same ID, when there is one, gives the colors of the dialog's window (Macintosh
+			// Toolbox Essentials, Dialog Manager, "Including Color in Your Alert and Dialog Boxes")
+			if (d)
+				_HIWindowApplyColorTable(d->window, 'dctb', dialogID);
 		}
 	}
 	free(raw);
@@ -1856,8 +1980,13 @@ void GetDialogItemText(Handle item, Str255 text)
 	if (it && d && d->te && d->teItem == (int) (it - d->items))
 		saveTE(d);
 	if (it && it->control)
+	{
 		GetControlTitle(it->control, text);
-	else if (item && *item)
+		return;
+	}
+	if (it && (Handle) it->data == item)
+		item = it->text;	// NULL for an item without text
+	if (item && *item)
 	{
 		Size n = _RecordGetMMHandleSize(item);
 
@@ -1883,8 +2012,9 @@ void SetDialogItemText(Handle item, ConstStr255Param text)
 	}
 	if (!item)
 		return;
-	if (it && d && it->text == item)
+	if (it && d && (it->text == item || (Handle) it->data == item))
 	{
+		// an item without text (a picture, an icon) is left as it is: its control's handle is not storage for a string
 		setItemBytes(d, it, text + 1, text[0]);
 		return;
 	}
@@ -1896,6 +2026,10 @@ void SetDialogItemText(Handle item, ConstStr255Param text)
 		redrawItem(d, (int) (it - d->items));
 }
 
+static void setItemControlBounds(DialogItem* item);
+
+// The rectangle of a control item is that of the item (Dialog Manager Reference, MoveDialogItem), also when the item was moved or sized while it
+// was hidden: an item that is shown again puts its control back on its rectangle
 static void setHidden(DialogRef theDialog, DialogItemIndex itemNo, bool hidden)
 {
 	Dialog* d = dialogOf(theDialog);
@@ -1911,6 +2045,8 @@ static void setHidden(DialogRef theDialog, DialogItemIndex itemNo, bool hidden)
 		InvalWindowRect(d->window, &area);
 	it->bounds.left += hidden ? kHiddenOffset : -kHiddenOffset;
 	it->bounds.right += hidden ? kHiddenOffset : -kHiddenOffset;
+	if (!hidden)
+		setItemControlBounds(it);
 	if (it->control)
 	{
 		if (hidden)
@@ -1953,7 +2089,9 @@ OSStatus SetDialogDefaultItem(DialogRef theDialog, DialogItemIndex newItem)
 	if (!d || newItem < 0 || newItem > d->count)
 		return paramErr;
 	d->defaultItem = newItem;
+	d->marksDefault = true;
 	syncRecordFields(d);
+	markDefaultButton(d);
 	if (IsWindowVisible(d->window))
 		InvalWindowRect(d->window, &(Rect) { -32768, -32768, 32767, 32767 });
 	return noErr;
@@ -2036,6 +2174,10 @@ DialogItemIndex Alert(SInt16 alertID, ModalFilterUPP modalFilter)
 
 	Dialog* d = makeDialog(&bounds, kAlertWindowClass, 0, NULL, itemsID, position, false, (WindowRef) -1, 0, -1);
 
+	// and so the alert color table of an alert
+	if (d)
+		_HIWindowApplyColorTable(d->window, 'actb', alertID);
+
 	if (!d)
 		return -1;
 	d->defaultItem = (stage & 8) ? 2 : 1;
@@ -2046,6 +2188,8 @@ DialogItemIndex Alert(SInt16 alertID, ModalFilterUPP modalFilter)
 
 	if (other <= d->count && kindOf(&d->items[other - 1]) == kButtonDialogItem)
 		d->cancelItem = other;
+	d->marksDefault = true;
+	markDefaultButton(d);
 	ShowWindow(d->window);
 	SelectWindow(d->window);
 
@@ -2121,6 +2265,14 @@ DialogRef NewColorDialog(void* dStorage, const Rect* boundsRect, ConstStr255Para
 	return newDialog(boundsRect, title, visible, procID, behind, goAwayFlag, refCon, items);
 }
 
+// The flags ask for the Appearance Manager's look and controls and for the control hierarchy, which every dialog has here, and for
+// ModalDialog() to move a movable modal dialog, which it always does (Dialog Manager Reference, Dialog Feature Flag Constants).
+DialogRef NewFeaturesDialog(void* inStorage, const Rect* inBoundsRect, ConstStr255Param inTitle, Boolean inIsVisible, SInt16 inProcID, WindowRef inBehind, Boolean inGoAwayFlag, SInt32 inRefCon, Handle inItemListHandle, UInt32 inFlags)
+{
+	(void) inFlags;
+	return newDialog(inBoundsRect, inTitle, inIsVisible, inProcID, inBehind, inGoAwayFlag, inRefCon, inItemListHandle);
+}
+
 // The extent of a list of items: the largest right and bottom of the rectangles
 static void ditlExtent(const unsigned char* raw, Size size, bool big, int* right, int* bottom)
 {
@@ -2147,22 +2299,11 @@ static void ditlExtent(const unsigned char* raw, Size size, bool big, int* right
 // documented to that precision. Evidence: black-box observation on Mojave 10.14.4 i386 (tier 2: items that
 // reached 90 across were appended to a window 300 wide, which became 395 wide, and the items began at 300).
 // Test: test_ditl in tests/src/classic_dialog_manager.c
-void AppendDITL(DialogRef theDialog, Handle theHandle, DITLMethod method)
+// Appends the items of a list (a copy, which this frees) to the dialog by the method of AppendDITL
+static void appendItemList(Dialog* d, unsigned char* copy, Size size, DITLMethod method)
 {
-	Dialog* d = dialogOf(theDialog);
-
-	if (!d || !theHandle || !*theHandle)
-		return;
-
-	Size size = _RecordGetMMHandleSize(theHandle);
-	unsigned char* copy = malloc(size ? size : 1);
 	Rect content;
 	int right, bottom, dh = 0, dv = 0;
-
-	if (!copy)
-		return;
-	memcpy(copy, *theHandle, size);
-
 	bool big = ditlIsBigEndian(copy, size);
 
 	GetWindowBounds(d->window, kWindowContentRgn, &content);
@@ -2171,6 +2312,13 @@ void AppendDITL(DialogRef theDialog, Handle theHandle, DITLMethod method)
 		dh = content.right - content.left;
 	else if (method == appendDITLBottom)
 		dv = content.bottom - content.top;
+	else if (method < 0 && -method <= d->count)
+	{
+		// a negative method: the items are offset from the top left corner of the item whose number is its absolute value (Dialog
+		// Manager Reference, AppendDITL)
+		dh = d->items[-method - 1].bounds.left;
+		dv = d->items[-method - 1].bounds.top;
+	}
 	if (addItems(d, copy, size, big, dh, dv) == noErr)
 	{
 		if (method == appendDITLRight)
@@ -2181,6 +2329,39 @@ void AppendDITL(DialogRef theDialog, Handle theHandle, DITLMethod method)
 			InvalWindowRect(d->window, &(Rect) { -32768, -32768, 32767, 32767 });
 	}
 	free(copy);
+}
+
+void AppendDITL(DialogRef theDialog, Handle theHandle, DITLMethod method)
+{
+	Dialog* d = dialogOf(theDialog);
+
+	if (!d || !theHandle || !*theHandle)
+		return;
+
+	Size size = _RecordGetMMHandleSize(theHandle);
+	unsigned char* copy = malloc(size ? size : 1);
+
+	if (!copy)
+		return;
+	memcpy(copy, *theHandle, size);
+	appendItemList(d, copy, size, method);
+}
+
+// AppendDITL with the items of the 'DITL' resource of that ID (Dialog Manager Reference, AppendDialogItemList): resNotFound when there is
+// no such resource
+OSErr AppendDialogItemList(DialogRef dialog, SInt16 ditlID, DITLMethod method)
+{
+	Dialog* d = dialogOf(dialog);
+	Size size = 0;
+	unsigned char* copy;
+
+	if (!d)
+		return paramErr;
+	copy = copyResource('DITL', ditlID, &size);
+	if (!copy)
+		return resNotFound;
+	appendItemList(d, copy, size, method);
+	return noErr;
 }
 
 // Removes the last items; the window stays as it is
@@ -2595,7 +2776,8 @@ static size_t putItem(unsigned char* buf, size_t at, Rect r, unsigned char type,
 // the texts are 338 points wide from 104; buttons are 20 high, at least 70 wide and as wide as their title and 32
 // points; the default button ends 24 points from the right, the cancel button is 12 left of it, the other button
 // begins at 112, the help button is at the left.
-static OSStatus createStandardAlert(AlertType alertType, CFStringRef error, CFStringRef explanation, const AlertStdCFStringAlertParamRec* given, Dialog** result)
+static OSStatus createStandardAlert(AlertType alertType, CFStringRef error, CFStringRef explanation, const AlertStdCFStringAlertParamRec* given,
+	WindowClass windowClass, Dialog** result)
 {
 	AlertStdCFStringAlertParamRec param;
 	CFStringRef titles[3];
@@ -2673,9 +2855,9 @@ static OSStatus createStandardAlert(AlertType alertType, CFStringRef error, CFSt
 	CFRelease(errorFont);
 	CFRelease(textFont);
 
-	// The window class of a movable alert; the position is at a third of the screen's height
+	// The window class is that of a movable alert or of an alert sheet; the position is at a third of the screen's height
 	Rect bounds = { 0, 0, height, kAlertWidth };
-	Dialog* d = makeDialogOfItems(&bounds, kMovableModalWindowClass, 0, NULL, list, (Size) length, 1,
+	Dialog* d = makeDialogOfItems(&bounds, windowClass, 0, NULL, list, (Size) length, 1,
 		param.position ? param.position : 0x300A, false, (WindowRef) -1, 0, -1);
 
 	if (!d)
@@ -2695,6 +2877,8 @@ static OSStatus createStandardAlert(AlertType alertType, CFStringRef error, CFSt
 	if (!param.helpButton)
 		HideControl(d->items[3].control);
 	d->defaultItem = param.defaultButton && shown[param.defaultButton - 1] ? param.defaultButton : 0;
+	d->marksDefault = true;
+	markDefaultButton(d);
 	d->cancelItem = param.cancelButton && shown[param.cancelButton - 1] ? param.cancelButton : 0;
 
 	*result = d;
@@ -2708,10 +2892,98 @@ OSStatus CreateStandardAlert(AlertType alertType, CFStringRef error, CFStringRef
 
 	if (!outAlert)
 		return paramErr;
-	status = createStandardAlert(alertType, error, explanation, param, &d);
+	status = createStandardAlert(alertType, error, explanation, param, kMovableModalWindowClass, &d);
 	if (status == noErr)
 		*outAlert = refOf(d);
 	return status;
+}
+
+static void sendSheetCommand(EventTargetRef target, UInt32 commandID, OptionBits options)
+{
+	HICommand command = { 0 };
+	EventRef event;
+
+	if (CreateEvent(NULL, kEventClassCommand, kEventCommandProcess, GetCurrentEventTime(), kEventAttributeNone, &event) != noErr)
+		return;
+	command.commandID = commandID;
+	SetEventParameter(event, kEventParamDirectObject, typeHICommand, sizeof(command), &command);
+	SendEventToEventTargetWithOptions(event, target, options);
+	ReleaseEvent(event);
+}
+
+// A button of a sheet closes it: the sheet's own handlers see the command, the sheet is hidden and its dialog disposed
+// of, and the command goes to the target the program gave. This runs from the event loop, after the button's tracking.
+static void closeSheet(EventLoopTimerRef timer, void* context)
+{
+	Dialog* d = context;
+	DialogRef dialog = refOf(d);
+	EventTargetRef notify = d->notifyTarget;
+	UInt32 commandID = d->sheetCommand;
+
+	sendSheetCommand(GetWindowEventTarget(d->window), commandID, kEventTargetDontPropagate);
+
+	// (a handler may have disposed of the dialog)
+	d = dialogOf(dialog);
+	if (!d)
+		return;
+	RemoveEventLoopTimer(d->sheetTimer);
+	d->sheetTimer = NULL;
+
+	WindowRef parent = NULL;
+
+	// A program that keeps the sheet from closing keeps the dialog
+	if (GetSheetWindowParent(d->window, &parent) == noErr && HideSheetWindow(d->window) != noErr)
+		return;
+	DisposeDialog(dialog);
+	if (notify)
+		sendSheetCommand(notify, commandID, 0);
+}
+
+static OSStatus sheetButtonHandler(EventHandlerCallRef call, EventRef event, void* userData)
+{
+	static const UInt32 kCommands[] = { kHICommandOK, kHICommandCancel, kHICommandOther };
+	Dialog* d = userData;
+	ControlRef control = NULL;
+	ControlPartCode part = kControlNoPart;
+
+	GetEventParameter(event, kEventParamDirectObject, typeControlRef, NULL, sizeof(control), NULL, &control);
+	GetEventParameter(event, kEventParamControlPart, typeControlPartCode, NULL, sizeof(part), NULL, &part);
+	for (int i = 0; i < 3 && i < d->count; i++)
+	{
+		if (d->items[i].control == control && part != kControlNoPart && !d->sheetTimer)
+		{
+			d->sheetCommand = kCommands[i];
+			InstallEventLoopTimer(GetMainEventLoop(), 0, 0, closeSheet, d, &d->sheetTimer);
+		}
+	}
+	return eventNotHandledErr;
+}
+
+// A standard alert to be shown with ShowSheetWindow(); it is invisible until then
+OSStatus CreateStandardSheet(AlertType alertType, CFStringRef error, CFStringRef explanation, const AlertStdCFStringAlertParamRec* param,
+	EventTargetRef notifyTarget, DialogRef* outSheet)
+{
+	static const EventTypeSpec kHit = { kEventClassControl, kEventControlHit };
+	Dialog* d = NULL;
+	OSStatus status;
+
+	if (!outSheet)
+		return paramErr;
+	status = createStandardAlert(alertType, error, explanation, param, kSheetAlertWindowClass, &d);
+	if (status != noErr)
+		return status;
+	_HIWindowClearClassic(d->window);
+	d->notifyTarget = notifyTarget;
+	if (d->cancelItem)
+		SetWindowCancelButton(d->window, d->items[d->cancelItem - 1].control);
+	status = InstallEventHandler(GetWindowEventTarget(d->window), sheetButtonHandler, 1, &kHit, d, &d->sheetHandler);
+	if (status != noErr)
+	{
+		DisposeDialog(refOf(d));
+		return status;
+	}
+	*outSheet = refOf(d);
+	return noErr;
 }
 
 // Runs the alert as a modal dialog, and disposes of it

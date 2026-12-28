@@ -18,7 +18,14 @@
 */
 
 #include <Foundation/Foundation.h>
+#import <MapKit/MKPlatformTypes.h>
 
-@interface MKMapView : NSObject
+FOUNDATION_EXPORT NSString * const MKMapViewDefaultAnnotationViewReuseIdentifier;
+FOUNDATION_EXPORT NSString * const MKMapViewDefaultClusterAnnotationViewReuseIdentifier;
+
+// A plain view that draws nothing. Messages it does not implement are still
+// forwarded to the stub: they return 0, or garbage for floating-point and
+// struct results.
+@interface MKMapView : MKPlatformView
 
 @end

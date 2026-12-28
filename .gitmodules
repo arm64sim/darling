@@ -502,6 +502,9 @@
 [submodule "src/external/moira"]
 	path = src/external/moira
 	url = https://github.com/darlinghq/darling-moira.git
+[submodule "src/external/sljit"]
+	path = src/external/sljit
+	url = https://github.com/zherczeg/sljit.git
 [submodule "src/external/OpenSwiftUI"]
 	path = src/external/OpenSwiftUI
 	url = https://github.com/darlinghq/OpenSwiftUI.git
@@ -547,3 +550,43 @@
 	path = src/external/swift-argument-parser
 	url = https://github.com/darlinghq/swift-argument-parser.git
 	branch = release/1.5.1
+[submodule "src/external/swift-atomics"]
+	path = src/external/swift-atomics
+	url = https://github.com/darlinghq/swift-atomics.git
+	branch = darling
+[submodule "src/external/swift-async-algorithms"]
+	path = src/external/swift-async-algorithms
+	url = https://github.com/darlinghq/swift-async-algorithms.git
+	branch = darling
+[submodule "src/external/darling-ascript"]
+	path = src/external/darling-ascript
+	url = https://github.com/darlinghq/darling-ascript.git
+	branch = main
+[submodule "src/external/fluidsynth"]
+	path = src/external/fluidsynth
+	url = https://github.com/darlinghq/fluidsynth.git
+[submodule "src/external/astc-encoder"]
+	path = src/external/astc-encoder
+	url = https://github.com/darlinghq/astc-encoder.git
+	branch = 5.x
+[submodule "src/external/highway"]
+	path = src/external/highway
+	url = https://github.com/darlinghq/darling-highway.git
+	branch = darling-v0.13.0
+[submodule "src/external/libjxl"]
+	path = src/external/libjxl
+	url = https://github.com/darlinghq/darling-libjxl.git
+	branch = darling-v0.13.0
+[submodule "src/external/skcms"]
+	path = src/external/skcms
+	url = https://github.com/darlinghq/darling-skcms.git
+	branch = darling-v0.13.0
+[submodule "src/external/swift-protobuf"]
+	path = src/external/swift-protobuf
+	url = https://github.com/apple/swift-protobuf.git
+[submodule "src/external/swift-collections"]
+	path = src/external/swift-collections
+	url = https://github.com/apple/swift-collections.git
+[submodule "src/external/harfbuzz"]
+	path = src/external/harfbuzz
+	url = https://github.com/darlinghq/darling-harfbuzz.git

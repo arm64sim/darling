@@ -17,10 +17,62 @@
  along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#import <MapKit/MKAnnotationView.h>
+#import "MKAnnotationViewSize.h"
 #import <darling-stub-forwarding.h>
 
 @implementation MKAnnotationView
+
+@synthesize annotation = _annotation;
+@synthesize reuseIdentifier = _reuseIdentifier;
+@synthesize enabled = _enabled;
+@synthesize image = _image;
+@synthesize centerOffset = _centerOffset;
+@synthesize calloutOffset = _calloutOffset;
+
+- (instancetype)initWithFrame:(NSRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        _enabled = YES;
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    if ((self = [super initWithCoder:coder])) {
+        _enabled = YES;
+    }
+    return self;
+}
+
+- (instancetype)initWithAnnotation:(id<MKAnnotation>)annotation reuseIdentifier:(NSString *)reuseIdentifier
+{
+    if ((self = [super initWithFrame:NSZeroRect])) {
+        _annotation = [annotation retain];
+        _reuseIdentifier = [reuseIdentifier copy];
+        _enabled = YES;
+    }
+    return self;
+}
+
+// GUESS: removing the image leaves the frame as it is.
+- (void)setImage:(MKPlatformImage *)image
+{
+    [image retain];
+    [_image release];
+    _image = image;
+    if (image != nil) {
+        MKSetAnnotationViewSize(self, NSSizeToCGSize([image size]));
+    }
+}
+
+- (void)dealloc
+{
+    [_image release];
+    [_annotation release];
+    [_reuseIdentifier release];
+    [super dealloc];
+}
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
 {

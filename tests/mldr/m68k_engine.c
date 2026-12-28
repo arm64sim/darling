@@ -245,7 +245,8 @@ static void test_clock(m68k_ctx* ctx)
 	setenv("TZ", "XXX-7", 1);
 	tzset();
 	const uint32_t east5 = guest_read32(ctx, M68K_LM_TIME);
-	wr32(LOWMEM + M68K_LM_TIME_ZONE_STAMP, 0);
+	// not 0, which is not old on a host that started less than a minute ago
+	wr32(LOWMEM + M68K_LM_TIME_ZONE_STAMP, rd32(LOWMEM + M68K_LM_TIME_ZONE_STAMP) - M68K_TIME_ZONE_MAX_AGE);
 	const uint32_t east7 = guest_read32(ctx, M68K_LM_TIME);
 	check(east7 - east5 >= 7200 - 1 && east7 - east5 <= 7200 + 1, "a Time read refreshes an old time zone, and only an old one");
 	check((int32_t) rd32(LOWMEM + M68K_LM_TIME_ZONE) == 25200, "the new zone is in the block");
@@ -951,6 +952,32 @@ int main(void)
 				check(strstr(buf, "0x0000  size=4  count=1") != NULL, "NULL read logged as unlisted");
 				check(strstr(buf, "0x016A") == NULL && strstr(buf, "0x0028") == NULL, "Ticks and vector fetch not logged as unlisted");
 			}
+		}
+		unlink(out_path);
+
+		// a program that never quits: a run a few seconds after the start writes a snapshot by itself
+		m68k_ctx* t_long = create(M68K_MODEL_68030);
+		if (t_long)
+		{
+			wr32(LOWMEM + 0x28, HANDLER);
+			PUT(HANDLER, 0x54AF, 0x0002, 0x4E73);   // ADDQ.L #2,2(SP); RTE
+			PUT(CODE, 0xA122, JMPL, HI(STUB(0)), LO(STUB(0)));
+			regs_init(REGS_A, CODE, STACK_A, 0);
+			m68k_run(t_long, REGS_A, 0);
+			check(access(out_path, F_OK) != 0, "no snapshot right after the start");
+			usleep(3100000);
+			regs_init(REGS_A, CODE, STACK_A, 0);
+			m68k_run(t_long, REGS_A, 0);
+			check(access(out_path, F_OK) == 0, "a later run writes a snapshot without a dump call or destroy");
+			FILE* f = fopen(out_path, "r");
+			char buf[1024] = "";
+			if (f)
+			{
+				buf[fread(buf, 1, sizeof(buf) - 1, f)] = '\0';
+				fclose(f);
+			}
+			check(strstr(buf, "m68k-trace: traps (total=2, unique=1)") != NULL, "the snapshot is cumulative");
+			m68k_destroy(t_long);
 		}
 		unlink(out_path);
 		unsetenv("DARLING_M68K_TRACE");

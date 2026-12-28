@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "cfm_main.h"
+#include "cfm_fragments.h"
 
 #include <string.h>
 
@@ -7,10 +8,19 @@
 #include "cfm_initblock.h"
 #include "cfm_resfork.h"
 #include "cfm_run.h"
+#include "cfm_toolbox.h"
 #include "classic_launch.h"
+
+static int failed;
+
+int cfm_main_failed(void)
+{
+	return failed;
+}
 
 static int fail(FILE *err, const char *path, const char *what)
 {
+	failed = 1;
 	fprintf(err, "LaunchCFMApp: %s: %s\n", path, what);
 	return 1;
 }
@@ -23,9 +33,46 @@ static int fail_error(FILE *err, const char *path, const struct cfm_error *e)
 	return fail(err, path, msg);
 }
 
+/* Nonzero when the fragment imports CarbonLib: a carbon program, which runs on Mac OS X too */
+static int imports_carbonlib(const struct cfm_fragment *f)
+{
+	struct pef_import_library library;
+	uint32_t i;
+
+	for (i = 0; i < f->loader.library_count; i++)
+		if (pef_loader_library(&f->loader, i, &library) == PEF_OK && !strcmp(library.name, "CarbonLib"))
+			return 1;
+	return 0;
+}
+
+/* A classic program (one that imports InterfaceLib, not CarbonLib) runs in the partition that its 'SIZE' resource -1 asks for */
+static void set_partition(const struct cfm_fragment *f, const struct cfm_host *host)
+{
+	uint8_t **(*get)(uint32_t type, int16_t id);
+	uint8_t **size;
+
+	if (imports_carbonlib(f) || host->find_routine == NULL)
+		return;
+	get = (uint8_t **(*)(uint32_t, int16_t))host->find_routine(host->ctx, "Get1Resource");
+	/* flags (2 bytes), preferred size, minimum size (4 bytes each, big endian) */
+	if (get != NULL && (size = get(0x53495A45 /* 'SIZE' */, -1)) != NULL && *size != NULL) {
+		const uint8_t *s = *size;
+
+		cfm_tb_set_partition((uint32_t)s[2] << 24 | (uint32_t)s[3] << 16 | (uint32_t)s[4] << 8 | s[5],
+			(long (*)(void))host->find_routine(host->ctx, "_MemoryBytesInUse"));
+	}
+}
+
 static int is_pef(const struct cfm_file *file)
 {
 	return file->length >= 8 && memcmp(file->data, "Joy!peff", 8) == 0;
+}
+
+static struct cfm_fragments *program_table;
+
+void cfm_main_set_fragments(struct cfm_fragments *fragments)
+{
+	program_table = fragments;
 }
 
 int cfm_main(int argc, char **argv, const struct cfm_host *host, FILE *err)
@@ -39,6 +86,8 @@ int cfm_main(int argc, char **argv, const struct cfm_host *host, FILE *err)
 	uint32_t block_address, result;
 	int loaded, status;
 	enum cfm_resfork_status sysres;
+	int16_t (*current_resource_file)(void);
+	int16_t app_refnum = 0;
 
 	if (argc != 2) {
 		fprintf(err, "usage: LaunchCFMApp <file.pef>\n");
@@ -48,6 +97,14 @@ int cfm_main(int argc, char **argv, const struct cfm_host *host, FILE *err)
 	loaded = cfm_file_load(path, host, &file, msg, sizeof msg);
 	if (!loaded && !file.regular)
 		return fail(err, path, msg);
+	/* 68k and PowerPC programs run here get the classic Resource Manager's ResError after a lookup that finds nothing */
+	{
+		typedef void (*set_classic_fn)(unsigned char);
+		set_classic_fn set = host->find_routine != NULL ? (set_classic_fn)host->find_routine(host->ctx, "_ResourceManagerSetClassicLookupErrors") : NULL;
+
+		if (set != NULL)
+			set(1);
+	}
 	/* Darling's System resources go into the chain first, so that the application's own file, opened after it, is above it and
 	   is the current one, as the System file was after every application's file */
 	sysmsg[0] = '\0';
@@ -60,24 +117,55 @@ int cfm_main(int argc, char **argv, const struct cfm_host *host, FILE *err)
 	   the classic back end's kind check. A PEF container, CFM-68K ones included, stays here. */
 	if (!loaded || !is_pef(&file)) {
 		status = classic_launch(path, loaded ? &file : NULL, host, err);
-		if (status != CLASSIC_LAUNCH_NOT_CLASSIC)
+		if (status != CLASSIC_LAUNCH_NOT_CLASSIC) {
+			/* the classic back end ends with this status when it could not prepare the program or had to stop it */
+			failed = status == CLASSIC_EXIT_FAILURE;
 			return status;
+		}
 		if (!loaded)
 			return fail(err, path, msg);
 	}
 	if (cfm_prepare(file.data, file.length, host, &fragment, &e) != CFM_OK)
 		return fail_error(err, path, &e);
-	if (cfm_resfork_open(path, &file, host, msg, sizeof msg) == CFM_RESFORK_FAILED)
+	switch (cfm_resfork_open(path, &file, host, msg, sizeof msg)) {
+	case CFM_RESFORK_FAILED:
 		return fail(err, path, msg);
+	case CFM_RESFORK_OPENED:
+		/* the application's resource file is now the current one */
+		current_resource_file = (int16_t (*)(void))(host->find_routine != NULL ? host->find_routine(host->ctx, "CurResFile") : NULL);
+		if (current_resource_file != NULL)
+			app_refnum = current_resource_file();
+		break;
+	default:
+		break;
+	}
 	if (!host->map(host->ctx, CFM_PAGE_SIZE, &block, &block_address))
 		return fail(err, path, "cannot map memory for the fragment initialization block");
 	base = strrchr(path, '/');
 	cfm_init_block_fill(block, block_address, file.address, (uint32_t)file.length, base != NULL ? base + 1 : path);
-	if (!classic_process_lowmem(path, host, err))
+	set_partition(&fragment, host);
+	if (!imports_carbonlib(&fragment) && host->find_routine != NULL) {
+		void (*classic_dialogs)(uint8_t) = (void (*)(uint8_t))host->find_routine(host->ctx, "_HIDialogsSetClassicProgram");
+
+		if (classic_dialogs != NULL)
+			classic_dialogs(1);
+
+		void (*classic_volumes)(uint8_t) = (void (*)(uint8_t))host->find_routine(host->ctx, "_FSSetClassicProgram");
+
+		if (classic_volumes != NULL)
+			classic_volumes(1);
+	}
+	if (!classic_process_lowmem(path, host, app_refnum, err)) {
+		failed = 1;
 		return 1;
-	classic_process_screen(path, &file, host);
+	}
+	classic_process_screen(path, &file, host, imports_carbonlib(&fragment));
 	cfm_host_window_ports_on_screen(host);
 	cfm_host_classic_pixels(host);
+	/* the program is one of the process's fragment connections: programs find their own with GetDiskFragment to look up what
+	   they export */
+	if (program_table != NULL && !cfm_fragments_add_program(program_table, &fragment, file.data, (uint32_t)file.length))
+		return fail(err, path, "no memory for the connection to the program");
 	if (cfm_run(&fragment, host, block_address, &result, &e) != CFM_OK)
 		return fail_error(err, path, &e);
 	return (int)result;

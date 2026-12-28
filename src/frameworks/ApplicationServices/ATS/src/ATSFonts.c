@@ -161,6 +161,192 @@ OSStatus ATSFontGetHorizontalMetrics(ATSFontRef iFont, ATSOptionFlags iOptions, 
 	return noErr;
 }
 
+// The font with that PostScript name, or kATSFontRefUnspecified. The name is compared exactly.
+ATSFontRef ATSFontFindFromPostScriptName(CFStringRef iName, ATSOptionFlags iOptions) {
+	ensureRegistry();
+	if (!iName || !gIDsByName)
+		return kATSFontRefUnspecified;
+	CFNumberRef n = CFDictionaryGetValue(gIDsByName, iName);
+	SInt32 id = 0;
+	if (n && CFNumberGetValue(n, kCFNumberSInt32Type, &id))
+		return (ATSFontRef) id;
+	return kATSFontRefUnspecified;
+}
+
+// ---------------------------------------------------------------- ATSFontFamily
+
+// A family reference of a 32-bit process is the Font Manager's family number (QD), so that both APIs name the same families
+// with the same numbers. The 64-bit Font Manager calls do not exist: there the reference is the position of the family in
+// the sorted list of the families Core Text has, plus one. A reference that names no family is -1 (kInvalidFontFamily).
+// The results for a missing name pointer (noErr) and for the references 0 and an unknown number (paramErr) are those of
+// macOS 26.7.3 (black-box observation; not documented).
+#define kNoFamily ((ATSFontFamilyRef) -1)
+
+#ifdef __LP64__
+static CFComparisonResult compareFamilies(const void *a, const void *b, void *context) {
+	return CFStringCompare((CFStringRef) a, (CFStringRef) b, 0);
+}
+
+static CFArrayRef copyFamilyNames(void) {
+	CFArrayRef names = CTFontManagerCopyAvailableFontFamilyNames();
+	if (!names)
+		return NULL;
+	CFMutableArrayRef sorted = CFArrayCreateMutableCopy(kCFAllocatorDefault, 0, names);
+	CFRelease(names);
+	CFArraySortValues(sorted, CFRangeMake(0, CFArrayGetCount(sorted)), compareFamilies, NULL);
+	return sorted;
+}
+
+static ATSFontFamilyRef familyFromName(CFStringRef name) {
+	ATSFontFamilyRef result = kNoFamily;
+	CFArrayRef families = copyFamilyNames();
+	for (CFIndex i = 0; families && i < CFArrayGetCount(families) && result == kNoFamily; i++)
+		if (CFStringCompare(CFArrayGetValueAtIndex(families, i), name, kCFCompareCaseInsensitive) == kCFCompareEqualTo)
+			result = (ATSFontFamilyRef) (i + 1);
+	if (families)
+		CFRelease(families);
+	return result;
+}
+
+static CFStringRef copyFamilyName(ATSFontFamilyRef family) {
+	CFStringRef result = NULL;
+	CFArrayRef families = copyFamilyNames();
+	if (families && family > 0 && family <= (ATSFontFamilyRef) CFArrayGetCount(families))
+		result = CFRetain(CFArrayGetValueAtIndex(families, family - 1));
+	if (families)
+		CFRelease(families);
+	return result;
+}
+#else
+static ATSFontFamilyRef familyFromName(CFStringRef name) {
+	Str255 pname;
+	if (!CFStringGetPascalString(name, pname, sizeof(pname), kCFStringEncodingMacRoman))
+		return kNoFamily;
+	return (ATSFontFamilyRef) (SInt32) FMGetFontFamilyFromName(pname);
+}
+
+static CFStringRef copyFamilyName(ATSFontFamilyRef family) {
+	Str255 name;
+	if (family == 0 || (ATSFontFamilyRef) (SInt32) (SInt16) family != family
+			|| FMGetFontFamilyName((FMFontFamily) family, name) != noErr)
+		return NULL;
+	return CFStringCreateWithPascalString(kCFAllocatorDefault, name, kCFStringEncodingMacRoman);
+}
+#endif
+
+ATSFontFamilyRef ATSFontFamilyFindFromName(CFStringRef iName, ATSOptionFlags iOptions) {
+	return iName ? familyFromName(iName) : kNoFamily;
+}
+
+OSStatus ATSFontFamilyGetName(ATSFontFamilyRef iFamily, ATSOptionFlags iOptions, CFStringRef *oName) {
+	CFStringRef name = copyFamilyName(iFamily);
+	if (!name)
+		return paramErr;
+	if (oName)
+		*oName = name;
+	else
+		CFRelease(name);
+	return noErr;
+}
+
+OSStatus ATSFontGetPostScriptName(ATSFontRef iFont, ATSOptionFlags iOptions, CFStringRef *oName) {
+	if (!oName)
+		return paramErr;
+	CFStringRef name = ATSFontCopyNameString((ATSUFontID) iFont, kFontPostscriptName);
+	if (!name)
+		return kATSInvalidFontAccess;
+	*oName = name;
+	return noErr;
+}
+
+// The table (big endian, as in the font) from iOffset on. The documented two-call pattern works: a NULL ioBuffer
+// only reports the size. The documentation is silent about an offset past the end of the table; it is paramErr here.
+OSStatus ATSFontGetTable(ATSFontRef iFont, FourCharCode iTag, ByteOffset iOffset, ByteCount iBufferSize, void *ioBuffer, ByteCount *oSize) {
+	CTFontDescriptorRef d = ATSFontDescriptorFromID((ATSUFontID) iFont);
+	if (!d)
+		return kATSInvalidFontAccess;
+	CTFontRef font = CTFontCreateWithFontDescriptor(d, 1.0, NULL);
+	CFDataRef table = font ? CTFontCopyTable(font, (CTFontTableTag) iTag, kCTFontTableOptionNoOptions) : NULL;
+	if (font)
+		CFRelease(font);
+	if (!table)
+		return kATSInvalidFontTableAccess;
+	OSStatus status = noErr;
+	ByteCount size = (ByteCount) CFDataGetLength(table);
+	if (iOffset > size) {
+		status = paramErr;
+	} else {
+		ByteCount available = size - iOffset;
+		ByteCount copied = 0;
+		if (ioBuffer) {
+			copied = available < iBufferSize ? available : iBufferSize;
+			memcpy(ioBuffer, CFDataGetBytePtr(table) + iOffset, copied);
+		} else {
+			copied = available;
+		}
+		if (oSize)
+			*oSize = copied;
+	}
+	CFRelease(table);
+	return status;
+}
+
+// The generation count of the font database changes with every addition, removal or change of a font. The fonts are
+// those of Core Text, read once (see ensureRegistry), and no ATS call changes them, so the count stays the same.
+ATSGeneration ATSGetGeneration(void) {
+	ensureRegistry();
+	return 1;
+}
+
+// ---------------------------------------------------------------- font notifications
+
+struct ATSFontNotificationRef_ {
+	struct ATSFontNotificationRef_ *next;
+	ATSNotificationCallback callback;
+	void *refCon;
+	ATSFontNotifyOption options;
+};
+
+static pthread_mutex_t gNotificationLock = PTHREAD_MUTEX_INITIALIZER;
+static struct ATSFontNotificationRef_ *gSubscriptions;
+
+// Subscribes to the changes of fonts and of the font directories. Nothing in this implementation changes them (see
+// ATSGetGeneration), so a callback is never called; the subscription is kept until it is cancelled.
+OSStatus ATSFontNotificationSubscribe(ATSNotificationCallback callback, ATSFontNotifyOption options, void *iRefcon, ATSFontNotificationRef *oNotificationRef) {
+	if (!callback)
+		return paramErr;
+	struct ATSFontNotificationRef_ *s = calloc(1, sizeof(*s));
+	if (!s)
+		return memFullErr;
+	s->callback = callback;
+	s->refCon = iRefcon;
+	s->options = options;
+	pthread_mutex_lock(&gNotificationLock);
+	s->next = gSubscriptions;
+	gSubscriptions = s;
+	pthread_mutex_unlock(&gNotificationLock);
+	if (oNotificationRef)
+		*oNotificationRef = s;
+	return noErr;
+}
+
+OSStatus ATSFontNotificationUnsubscribe(ATSFontNotificationRef notificationRef) {
+	OSStatus status = paramErr;
+	if (!notificationRef)
+		return paramErr;
+	pthread_mutex_lock(&gNotificationLock);
+	for (struct ATSFontNotificationRef_ **p = &gSubscriptions; *p; p = &(*p)->next) {
+		if (*p == notificationRef) {
+			*p = notificationRef->next;
+			free(notificationRef);
+			status = noErr;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&gNotificationLock);
+	return status;
+}
+
 // ---------------------------------------------------------------- ATSUI font lists
 
 OSStatus ATSUFontCount(ItemCount *oFontCount) {

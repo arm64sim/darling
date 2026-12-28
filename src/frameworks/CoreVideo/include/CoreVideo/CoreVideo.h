@@ -26,14 +26,18 @@
 
 #include <CoreVideo/CVReturn.h>
 #include <CoreVideo/CVBase.h>
+#include <IOSurface/IOSurface.h>
 
+#if !TARGET_OS_IPHONE
 #include <CoreVideo/CVDisplayLink.h>
+#endif
 #include <CoreVideo/CVHostTime.h>
 #include <CoreVideo/CVPixelBuffer.h>
 #include <CoreVideo/CVPixelFormatDescription.h>
 #include <CoreVideo/CVPixelBufferPool.h>
 #include <CoreVideo/CVMetalTexture.h>
 #include <CoreVideo/CVMetalTextureCache.h>
+#include <CoreVideo/CVOpenGLBuffer.h>
 #include <CoreVideo/CVOpenGLTexture.h>
 #include <CoreVideo/CVOpenGLTextureCache.h>
 #if TARGET_OS_IPHONE
