@@ -566,6 +566,9 @@ void _QDPortUsePixels(CGrafPtr port, PixMapHandle pm) {
 	p->rowBytes = (size_t) (src->rowBytes & 0x3FFF);
 	p->length = p->rowBytes * (size_t) (src->bounds.bottom - src->bounds.top);
 	QDPortSyncBitMapView(p);
+	// the color fields of the record are pixel values of these pixels
+	QDPortUpdateColorIndex(p, true);
+	QDPortUpdateColorIndex(p, false);
 }
 
 PixMapHandle GetGWorldPixMap(GWorldPtr offscreenGWorld) {
@@ -1051,6 +1054,17 @@ Boolean _QDPortSetBitMap(CGrafPtr port, Ptr baseAddr, short rowBytes, const Rect
 	return true;
 }
 
+// SPI for the classic launcher, whose GrafPorts are ports of one bit a pixel here: the record keeps color numbers
+void _QDPortUseColorNumbers(CGrafPtr port) {
+	struct QDPort *p = PORT_FROM(port);
+
+	if (p == NULL || !QDPortIsLive(p))
+		return;
+	p->colorNumbers = true;
+	QDPortUpdateColorIndex(p, true);
+	QDPortUpdateColorIndex(p, false);
+}
+
 // For the Window Manager (not an Apple API, exported on purpose like _QDPortOriginPixels): the window port of a classic program that
 // NewWindow or GetNewWindow made gets the record of a GrafPort (whether the window shows the display's memory or has pixels of its own).
 // Nothing happens for a port that is not live or is not a window port.
@@ -1063,20 +1077,36 @@ void _QDPortUseGrafPortLayout(CGrafPtr port) {
 	p->fracHPenState = p->fracHPen;
 	p->grafPortLayout = true;
 	p->exposed = true; // the program holds the address of the pixels in the record
+	QDPortUpdateColorIndex(p, true);
+	QDPortUpdateColorIndex(p, false);
 	QDPortSyncBitMapView(p);
 }
 
-// The pixel at the top left of the port rectangle: the first pixel when the port has pixels of its own, else the display's memory
-// at the position of the window.
+// Whether the origin pixel is where pixMap.bounds put the port rectangle: always in the display's memory, and in pixels of the port's own
+// when the whole rectangle is inside them (SetPortBounds) and it is no window port. Else, and while redirected (SetOrigin leaves the set-aside bounds), it is the first.
+static Boolean originFollowsBounds(const struct QDPort *port) {
+	if (port->bitsRedirected)
+		return port->ownBits.screenMapped;
+	if (port->screenMapped)
+		return true;
+	if (port->isWindowPort)
+		return false;
+	const Rect *r = &port->portRect, *b = &port->pixMap.bounds;
+
+	return r->left < r->right && r->top < r->bottom && r->left >= b->left && r->top >= b->top && r->right <= b->right
+		&& r->bottom <= b->bottom && (size_t) (r->bottom - b->top) * port->rowBytes <= port->length
+		&& (size_t) (r->right - b->left) * (size_t) port->pixMap.pixelSize <= port->rowBytes * 8;
+}
+
+// The pixel at the top left of the port rectangle, in the port's pixels or the display's memory (see originFollowsBounds).
 // For 1, 2 and 4 bits a pixel it is the byte that holds that pixel, which the pixels before it in that byte (QDPortOriginSkip) precede.
 Ptr QDPortOriginPixels(const struct QDPort *port) {
 	// the window's own pixels, also while the port draws into a BitMap of the program
 	Ptr pixels = port->bitsRedirected ? port->ownBits.pixels : port->pixels;
-	Boolean mapped = port->bitsRedirected ? port->ownBits.screenMapped : port->screenMapped;
 	const PixMap *map = port->bitsRedirected ? &port->ownBits.pixMap : &port->pixMap;
 	size_t rowBytes = port->bitsRedirected ? port->ownBits.rowBytes : port->rowBytes;
 
-	if (!mapped)
+	if (!originFollowsBounds(port))
 		return pixels;
 	size_t depth = (size_t) map->pixelSize;
 	ptrdiff_t column = port->portRect.left - map->bounds.left;
@@ -1085,13 +1115,12 @@ Ptr QDPortOriginPixels(const struct QDPort *port) {
 }
 
 // The number of pixels of a row of 1, 2 or 4 bits a pixel that come before the origin pixel in its byte (0 for the other depths and for
-// a port with pixels of its own)
+// a port whose origin pixel is the first one)
 size_t QDPortOriginSkip(const struct QDPort *port) {
 	const PixMap *map = port->bitsRedirected ? &port->ownBits.pixMap : &port->pixMap;
-	Boolean mapped = port->bitsRedirected ? port->ownBits.screenMapped : port->screenMapped;
 	size_t depth = (size_t) map->pixelSize;
 
-	if (!mapped || depth >= 8)
+	if (depth >= 8 || !originFollowsBounds(port))
 		return 0;
 	return columnSkip(port->portRect.left - map->bounds.left, depth);
 }

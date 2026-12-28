@@ -96,6 +96,16 @@ public final class IntentParameter<Value>: AnyIntentValue, @unchecked Sendable
         case slider
     }
 
+    /// Which parts of a date are entered.
+    public enum DateKind: Hashable, Sendable {
+        /// The date alone.
+        case date
+        /// The time alone.
+        case time
+        /// The date and the time.
+        case dateTime
+    }
+
     /// What applies to only one type of value.
     enum Options: Sendable {
         case none
@@ -308,6 +318,31 @@ extension IntentParameter where Value.ValueType == IntentFile {
     }
 }
 
+// The mode is not kept and the documented parameterMode is not here: on macOS 26.7.3 it was nil for every parameter
+// that was tried, https://github.com/cristim/darling/actions/runs/52047477271
+@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
+extension IntentParameter where Value.ValueType == IntentPerson {
+    /// A parameter with a title.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, *)
+    public convenience init(title: LocalizedStringResource, description: LocalizedStringResource? = nil,
+                            default defaultValue: Value.UnwrappedType? = nil,
+                            mode: _const IntentPerson.ParameterMode = .contact,
+                            requestValueDialog: IntentDialog? = nil,
+                            inputConnectionBehavior: _const InputConnectionBehavior = .default) {
+        self.init(title, defaultValue, requestValueDialog)
+    }
+
+    /// A parameter without a title.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, *)
+    public convenience init(description: LocalizedStringResource? = nil,
+                            default defaultValue: Value.UnwrappedType? = nil,
+                            mode: _const IntentPerson.ParameterMode = .contact,
+                            requestValueDialog: IntentDialog? = nil,
+                            inputConnectionBehavior: _const InputConnectionBehavior = .default) {
+        self.init(nil, defaultValue, requestValueDialog)
+    }
+}
+
 @available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
 extension IntentParameter where Value.ValueType == AttributedString {
     /// A parameter with a title.
@@ -315,6 +350,27 @@ extension IntentParameter where Value.ValueType == AttributedString {
                             default defaultValue: _const Value.UnwrappedType? = nil, requestValueDialog: IntentDialog? = nil,
                             inputConnectionBehavior: _const InputConnectionBehavior = .default) {
         self.init(title, defaultValue, requestValueDialog)
+    }
+
+    /// A parameter without a title.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, *)
+    public convenience init(description: LocalizedStringResource? = nil,
+                            default defaultValue: _const Value.UnwrappedType? = nil, requestValueDialog: IntentDialog? = nil,
+                            inputConnectionBehavior: _const InputConnectionBehavior = .default) {
+        self.init(nil, defaultValue, requestValueDialog)
+    }
+}
+
+@available(macOS 13.0, iOS 16.0, watchOS 9.0, tvOS 16.0, *)
+extension IntentParameter where Value.ValueType == Date {
+    /// A parameter without a title.
+    // Nothing in Darling shows an editor for a date, so the kind is not kept.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, *)
+    public convenience init(description: LocalizedStringResource? = nil,
+                            default defaultValue: Value.UnwrappedType? = nil, kind: _const DateKind = .dateTime,
+                            requestValueDialog: IntentDialog? = nil,
+                            inputConnectionBehavior: _const InputConnectionBehavior = .default) {
+        self.init(nil, defaultValue, requestValueDialog)
     }
 }
 
@@ -357,6 +413,20 @@ extension IntentParameter where Value.ValueType: AppEntity {
                             default defaultValue: Value.UnwrappedType? = nil, requestValueDialog: IntentDialog? = nil,
                             requestDisambiguationDialog: IntentDialog? = nil,
                             inputConnectionBehavior: _const InputConnectionBehavior = .default) {
+        self.init(title, defaultValue, requestValueDialog, disambiguation: requestDisambiguationDialog)
+    }
+
+    /// A parameter whose values the provider offers.
+    // Nothing in Darling asks the provider, so it is not kept.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, *)
+    public convenience init<OptionsProvider>(title: LocalizedStringResource,
+                                             description: LocalizedStringResource? = nil,
+                                             default defaultValue: Value.UnwrappedType? = nil,
+                                             requestValueDialog: IntentDialog? = nil,
+                                             requestDisambiguationDialog: IntentDialog? = nil,
+                                             inputConnectionBehavior: _const InputConnectionBehavior = .default,
+                                             optionsProvider: OptionsProvider)
+        where OptionsProvider: DynamicOptionsProvider, Value.ValueType == OptionsProvider.DefaultValue.ValueType {
         self.init(title, defaultValue, requestValueDialog, disambiguation: requestDisambiguationDialog)
     }
 

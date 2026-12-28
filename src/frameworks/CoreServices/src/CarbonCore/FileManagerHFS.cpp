@@ -22,6 +22,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 // FileManager.cpp; an item is found by turning (volume, directory ID, name) into its path.
 // Reference: Inside Macintosh: Files, and Files.h.
 
+#include <CarbonCore/MixedModeCallable.h>
 #include <CarbonCore/Files.h>
 #include <CarbonCore/Aliases.h>
 #include <CarbonCore/MacErrors.h>
@@ -70,8 +71,6 @@ std::string hfsDefaultDirectory()
 	return getcwd(cwd, sizeof(cwd)) ? std::string(cwd) : std::string("/");
 }
 
-std::string utf8ToHFSName(const std::string& name);
-
 static std::string convertName(const char* bytes, size_t length, CFStringEncoding from, CFStringEncoding to, bool precompose)
 {
 	const std::string given(bytes, length);
@@ -102,22 +101,28 @@ static std::string convertName(const char* bytes, size_t length, CFStringEncodin
 	return result;
 }
 
+bool isUTF8(const unsigned char* bytes, size_t length)
+{
+	if (length >= 3 && memcmp(bytes, "\xef\xbb\xbf", 3) == 0)
+		return isUTF8(bytes + 3, length - 3);
+	CFStringRef string = CFStringCreateWithBytes(nullptr, bytes, (CFIndex) length, kCFStringEncodingUTF8, false);
+	if (!string)
+		return false;
+	std::string back(length, '\0');
+	CFIndex size = 0;
+	const CFIndex characters = CFStringGetLength(string);
+	const bool same = CFStringGetBytes(string, CFRangeMake(0, characters), kCFStringEncodingUTF8, 0, false, (UInt8*) &back[0], (CFIndex) length, &size) == characters
+		&& (size_t) size == length && memcmp(back.data(), bytes, length) == 0;
+	CFRelease(string);
+	return same;
+}
+
 std::string hfsNameToUTF8(const unsigned char* bytes, size_t length)
 {
 	// the bytes of a name that utf8ToHFSName could not convert are its UTF-8 still
 	const std::string given((const char*) bytes, length);
-	if (length > 0)
-	{
-		CFStringRef string = CFStringCreateWithBytes(nullptr, bytes, (CFIndex) length, kCFStringEncodingUTF8, false);
-		if (string)
-		{
-			const bool ascii = std::all_of(given.begin(), given.end(), [](char c) { return (unsigned char) c < 0x80; });
-			const bool unconverted = !ascii && utf8ToHFSName(given) == given;
-			CFRelease(string);
-			if (unconverted)
-				return given;
-		}
-	}
+	if (isUTF8(bytes, length) && utf8ToHFSName(given) == given)
+		return given;
 	return convertName(given.data(), given.size(), kCFStringEncodingMacRoman, kCFStringEncodingUTF8, false);
 }
 
@@ -1013,7 +1018,7 @@ OSErr PBCatSearchAsync(CSParamPtr paramBlock)
 		return paramErr;
 	OSErr err = PBCatSearchSync(paramBlock);
 	if (paramBlock->ioCompletion)
-		((void (*)(void*)) paramBlock->ioCompletion)(paramBlock);
+		_MixedModeCallableProc((void (*)(void*)) paramBlock->ioCompletion)(paramBlock);
 	return err;
 }
 
@@ -1800,7 +1805,11 @@ OSErr PBHGetVInfoSync(HParmBlkPtr paramBlock)
 		return paramErr;
 	HVolumeParam* p = &paramBlock->volumeParam;
 	FSVolumeRefNum actualVolume = kBootVolumeRefNum;
-	OSErr err = volumeInfo(p->ioVRefNum, p->ioVolIndex, p->ioNamePtr, &info, &actualVolume);
+	SInt16 vRefNum = p->ioVRefNum;
+	// A positive number names a drive (Inside Macintosh: Files, "Naming volumes")
+	if (g_fsClassicProgram && vRefNum >= classicDriveNumber(kBootVolumeRefNum))
+		vRefNum = (SInt16) (kBootVolumeRefNum - (vRefNum - classicDriveNumber(kBootVolumeRefNum)));
+	OSErr err = volumeInfo(vRefNum, p->ioVolIndex, p->ioNamePtr, &info, &actualVolume);
 	if (err == noErr)
 	{
 		p->ioVRefNum = actualVolume;
@@ -2188,7 +2197,7 @@ OSErr PBGetFCBInfoAsync(FCBPBPtr paramBlock)
 		return paramErr;
 	OSErr err = PBGetFCBInfoSync(paramBlock);
 	if (paramBlock->ioCompletion)
-		((void (*)(void*)) paramBlock->ioCompletion)(paramBlock);
+		_MixedModeCallableProc((void (*)(void*)) paramBlock->ioCompletion)(paramBlock);
 	return err;
 }
 
@@ -2198,7 +2207,7 @@ OSErr PBGetCatInfoAsync(CInfoPBPtr paramBlock)
 		return paramErr;
 	OSErr err = PBGetCatInfoSync(paramBlock);
 	if (paramBlock->hFileInfo.ioCompletion)
-		((void (*)(void*)) paramBlock->hFileInfo.ioCompletion)(paramBlock);
+		_MixedModeCallableProc((void (*)(void*)) paramBlock->hFileInfo.ioCompletion)(paramBlock);
 	return err;
 }
 
@@ -2208,7 +2217,7 @@ OSErr PBSetCatInfoAsync(CInfoPBPtr paramBlock)
 		return paramErr;
 	OSErr err = PBSetCatInfoSync(paramBlock);
 	if (paramBlock->hFileInfo.ioCompletion)
-		((void (*)(void*)) paramBlock->hFileInfo.ioCompletion)(paramBlock);
+		_MixedModeCallableProc((void (*)(void*)) paramBlock->hFileInfo.ioCompletion)(paramBlock);
 	return err;
 }
 
@@ -2811,7 +2820,7 @@ static void deliver(FNSubscription* sub, FNMessage message, OptionBits flags)
 			if (!g_subscriptions.count(sub))
 				return;
 		}
-		callback(message, flags, refcon, (FNSubscriptionRef) sub);
+		_MixedModeCallableProc(callback)(message, flags, refcon, (FNSubscriptionRef) sub);
 	});
 	CFRunLoopWakeUp(sub->runLoop);
 }
@@ -2834,7 +2843,7 @@ static void deliverNow(CFRunLoopTimerRef timer, void* info)
 		if (!g_subscriptions.count(d->sub))
 			return;
 	}
-	d->callback(d->message, d->flags, d->refcon, (FNSubscriptionRef) d->sub);
+	_MixedModeCallableProc(d->callback)(d->message, d->flags, d->refcon, (FNSubscriptionRef) d->sub);
 }
 
 static void releaseDelivery(const void* info)
@@ -2940,8 +2949,8 @@ static void ensureFCBStructures()
 	putBE32(g_vcb + 28, 512);                        // vcbAlBlkSiz
 	g_vcb[44] = (uint8_t) strlen(kBootVolumeName);   // vcbVN
 	memcpy(g_vcb + 45, kBootVolumeName, strlen(kBootVolumeName));
-	putBE16(g_vcb + 72, 1);                          // vcbDrvNum
-	putBE16(g_vcb + 74, 0xFFFF);                     // vcbDRefNum
+	putBE16(g_vcb + 72, classicDriveNumber(kBootVolumeRefNum));  // vcbDrvNum
+	putBE16(g_vcb + 74, (uint16_t) kClassicDiskDriverRefNum);    // vcbDRefNum
 	putBE16(g_vcb + 78, (uint16_t) kBootVolumeRefNum);  // vcbVRefNum
 	// the queue header: qFlags, qHead, qTail
 	memset(g_vcbQueue, 0, 10);
@@ -3048,7 +3057,7 @@ extern "C" void* _FSGetDrvQHdr(void)
 	{
 		FSVolumeInfo info;
 		memset(&info, 0, sizeof info);
-		if (FSGetVolumeInfo(volumes[i].vRefNum, 0, nullptr, kFSVolInfoSizes | kFSVolInfoFSInfo | kFSVolInfoDriveInfo, &info,
+		if (FSGetVolumeInfo(volumes[i].vRefNum, 0, nullptr, kFSVolInfoSizes, &info,
 			nullptr, nullptr) != noErr)
 			info = FSVolumeInfo();
 
@@ -3060,9 +3069,9 @@ extern "C" void* _FSGetDrvQHdr(void)
 		slot[1] = 8;                                   // a disk that cannot be ejected is in the drive
 		putBE32(element, i + 1 < count ? (uint32_t) (uintptr_t) (slot + kDrvQSlotSize + 4) : 0);   // qLink
 		putBE16(element + 4, 1);                       // qType: the size is in dQDrvSz and dQDrvSz2
-		putBE16(element + 6, info.driveNumber);        // dQDrive
-		putBE16(element + 8, (uint16_t) info.driverRefNum);   // dQRefNum
-		putBE16(element + 10, (uint16_t) info.filesystemID);  // dQFSID
+		putBE16(element + 6, classicDriveNumber(volumes[i].vRefNum));  // dQDrive
+		putBE16(element + 8, (uint16_t) kClassicDiskDriverRefNum);     // dQRefNum
+		putBE16(element + 10, 0);                                      // dQFSID: HFS
 		putBE16(element + 12, (uint16_t) blocks);      // dQDrvSz: the low word of the block count
 		putBE16(element + 14, (uint16_t) (blocks >> 16));     // dQDrvSz2: the high word
 	}
